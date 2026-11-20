@@ -13,6 +13,7 @@ def generate_launch_description():
     serial_port = LaunchConfiguration('serial_port')
     use_stubs = LaunchConfiguration('use_stubs')
     marker_file = LaunchConfiguration('marker_file')
+    use_app = LaunchConfiguration('use_app')
     return LaunchDescription([
         DeclareLaunchArgument(
             'serial_port', default_value='/tmp/esp_pi',
@@ -28,6 +29,11 @@ def generate_launch_description():
             output='screen',
             parameters=[{'port': serial_port}],
         ),
+        DeclareLaunchArgument(
+            'use_app', default_value='false',
+            description='Also start app_bridge: the nurse web page, approvals, alerts and the '
+                        'visit log. Do not run the demo_stubs approval and alert servers at '
+                        'the same time'),
         DeclareLaunchArgument(
             'marker_file',
             default_value=PathJoinSubstitution(
@@ -79,4 +85,13 @@ def generate_launch_description():
             executable='decision_engine', 
             name='decision_engine',
             output='screen'),
+        Node(
+            package='isocare_app',
+            executable='app_bridge',
+            name='app_bridge',
+            output='screen',
+            condition=IfCondition(use_app),
+            # Bed ids must match the marker names in config/markers.yaml.
+            parameters=[{'port': 8080, 'beds': ['A', 'B']}],
+        ),
     ])
