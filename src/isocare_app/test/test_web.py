@@ -1,0 +1,182 @@
+"""Tests for isocare_app.web (the REST API). Needs fastapi and httpx; no ROS."""
+
+from pathlib import Path
+import sys
+
+try:
+    from isocare_app import app_core as ac
+    from isocare_app import web
+except ImportError:  # running from the repo without sourcing the workspace
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from isocare_app import app_core as ac
+    from isocare_app import web
+from fastapi.testclient import TestClient
+import pytest
+
+
+class Env:
+    """A core, a scripted start_visit and a test client on one app."""
+
+    def __init__(self, static_dir=None):
+        """Build the app with beds A and B, a fixed clock and a fast WebSocket poll."""
+        self.core = ac.AppCore(':memory:', now=0.0)
+        self.started = []                       # bed ids start_visit was called with
+        self.answer = (True, 'state is GO_TO_BED')
+        self.app = web.create_app(self.core, self._start_visit, ['A', 'B'],
+                                  static_dir=static_dir, clock=lambda: 100.0, poll_s=0.02)
+        self.client = TestClient(self.app)
+
+    def _start_visit(self, bed_id):
+        """Pretend to call /mission/start."""
+        self.started.append(bed_id)
+        return self.answer
+
+
+@pytest.fixture
+def env():
+    """A fresh Env."""
+    return Env()
+
+
+def sara(client, patient_id='P001', **extra):
+    """POST a demo patient and return the response."""
+    body = {'id': patient_id, 'name': 'Sara Ali', 'age': 34, 'phone': '0100',
+            'allergies': 'penicillin', 'bed_id': 'A'}
+    body.update(extra)
+    return client.post('/api/patients', json=body)
+
+
+# ----------------------------------------------------------------------
+# State, beds, sending the robot
+# ----------------------------------------------------------------------
+
+def test_state_and_beds(env):
+    """The state is the core's snapshot; the beds are the configured ones."""
+    assert env.client.get('/api/state').json() == env.core.snapshot()
+    assert env.client.get('/api/beds').json() == {'beds': ['A', 'B']}
+
+
+def test_send_robot_to_a_bed_opens_a_visit(env):
+    """An accepted start calls the robot once and opens the visit row for that bed."""
+    response = env.client.post('/api/visits', json={'bed_id': ' A '})
+    assert response.status_code == 200
+    assert env.started == ['A']
+    visit = env.core.current_visit()
+    assert visit['bed_id'] == 'A' and visit['started_at'] == 100.0
+
+
+def test_refused_start_shows_the_robots_message_and_opens_nothing(env):
+    """If the robot is busy the nurse sees its message and no visit appears."""
+    env.answer = (False, 'busy: state is DECIDE')
+    response = env.client.post('/api/visits', json={'bed_id': 'A'})
+    assert response.status_code == 409
+    assert response.json()['detail'] == 'busy: state is DECIDE'
+    assert env.core.current_visit() is None
+
+
+def test_unknown_bed_never_reaches_the_robot(env):
+    """A bed that is not configured is refused before calling the robot."""
+    response = env.client.post('/api/visits', json={'bed_id': 'Z'})
+    assert response.status_code == 400
+    assert env.started == []
+
+
+# ----------------------------------------------------------------------
+# Approvals and alerts
+# ----------------------------------------------------------------------
+
+def test_accepting_an_approval_resolves_it_and_the_second_phone_is_too_late(env):
+    """First answer wins; the same request answered again is a 409."""
+    pending = env.core.request_approval('P001', 'A', 1, 'qr', 'HR 72', 1.0)
+    url = f'/api/approvals/{pending.id}/answer'
+    assert env.client.post(url, json={'approved': True}).status_code == 200
+    assert pending.result == {'approved': True, 'reason': ''}
+    assert env.client.post(url, json={'approved': False}).status_code == 409
+
+
+def test_denying_with_a_reason(env):
+    """The reason travels to the manager."""
+    pending = env.core.request_approval('P001', 'A', 1, 'qr', 'HR 72', 1.0)
+    env.client.post(f'/api/approvals/{pending.id}/answer',
+                    json={'approved': False, 'reason': 'allergic'})
+    assert pending.result == {'approved': False, 'reason': 'allergic'}
+
+
+def test_acknowledging_an_alert(env):
+    """Acknowledge resolves the alert once; a second try is a 409."""
+    pending = env.core.request_alert('A', 'blocked', 1.0)
+    assert env.client.post(f'/api/alerts/{pending.id}/ack').status_code == 200
+    assert pending.result == {'acknowledged': True}
+    assert env.client.post(f'/api/alerts/{pending.id}/ack').status_code == 409
+
+
+# ----------------------------------------------------------------------
+# Patients
+# ----------------------------------------------------------------------
+
+def test_register_get_and_list_patients(env):
+    """A new patient is created (201), can be read back and listed."""
+    response = sara(env.client)
+    assert response.status_code == 201
+    assert response.json()['name'] == 'Sara Ali'
+    assert env.client.get('/api/patients/P001').json()['allergies'] == 'penicillin'
+    assert [p['id'] for p in env.client.get('/api/patients').json()] == ['P001']
+
+
+def test_patient_errors(env):
+    """Duplicate 409, blank name 400, bad type 422, unknown patient 404."""
+    sara(env.client)
+    assert sara(env.client).status_code == 409
+    assert sara(env.client, 'P002', name=' ').status_code == 400
+    assert sara(env.client, 'P003', age='old').status_code == 422
+    assert env.client.get('/api/patients/P404').status_code == 404
+    assert env.client.put('/api/patients/P404', json={'phone': '1'}).status_code == 404
+
+
+def test_update_patient_changes_only_what_is_sent(env):
+    """A PUT with one field leaves the others alone."""
+    sara(env.client)
+    response = env.client.put('/api/patients/P001', json={'phone': '0222'})
+    assert response.status_code == 200
+    body = response.json()
+    assert body['phone'] == '0222' and body['name'] == 'Sara Ali' and body['age'] == 34
+
+
+# ----------------------------------------------------------------------
+# Visit log and drawer labels
+# ----------------------------------------------------------------------
+
+def test_visit_log_notes_and_filter(env):
+    """The nurse adds complaint and diagnosis; the log can be filtered by patient."""
+    sara(env.client)
+    env.core.set_mission_state('GO_TO_BED', 1.0)
+    env.core.request_approval('P001', 'A', 0, 'qr', 's', 2.0)
+    env.core.set_mission_state('IDLE', 3.0)
+    visit = env.client.get('/api/visits').json()[0]
+    assert visit['patient_name'] == 'Sara Ali'
+    saved = env.client.put(f"/api/visits/{visit['id']}",
+                           json={'complaint': 'headache', 'diagnosis': 'migraine'}).json()
+    assert saved['complaint'] == 'headache' and saved['diagnosis'] == 'migraine'
+    assert len(env.client.get('/api/visits', params={'patient_id': 'P001'}).json()) == 1
+    assert env.client.get('/api/visits', params={'patient_id': 'P404'}).json() == []
+
+
+def test_visit_update_errors_and_attaching_a_patient(env):
+    """Unknown visit 404; a visit without a patient can be attached to one."""
+    assert env.client.put('/api/visits/9', json={'complaint': 'x'}).status_code == 404
+    sara(env.client)
+    env.core.set_mission_state('ALERT', 1.0)
+    env.core.request_alert('A', 'patient not identified: no QR in view', 2.0)
+    visit_id = env.core.current_visit()['id']
+    assert env.client.put(f'/api/visits/{visit_id}',
+                          json={'patient_id': 'P404'}).status_code == 404
+    assert env.client.put(f'/api/visits/{visit_id}',
+                          json={'patient_id': 'P001'}).json()['patient_id'] == 'P001'
+
+
+def test_drawer_labels(env):
+    """The nurse names the medicine in drawer 1; drawer 7 does not exist."""
+    labels = env.client.put('/api/drawer-labels/1', json={'medicine': 'paracetamol'}).json()
+    assert labels[1] == {'drawer_id': 1, 'medicine': 'paracetamol'}
+    assert env.client.get('/api/drawer-labels').json() == labels
+    assert env.client.put('/api/drawer-labels/7', json={'medicine': 'x'}).status_code == 404
