@@ -140,7 +140,7 @@ class AppCore:
         for drawer_id in range(DRAWER_COUNT):
             self._run('INSERT OR IGNORE INTO drawer_labels (drawer_id, medicine) VALUES (?, ?)',
                       (drawer_id, ''))
-        self._run("UPDATE visits SET ended_at = ?, end_state = ? WHERE ended_at IS NULL",
+        self._run('UPDATE visits SET ended_at = ?, end_state = ? WHERE ended_at IS NULL',
                   (now, INTERRUPTED))
 
     # ------------------------------------------------------------------
@@ -334,9 +334,9 @@ class AppCore:
         with self._lock:
             visit_id = self._ensure_visit(bed_id, now)
             medicine = self.medicine_for(drawer_id)
-            self._run("UPDATE visits SET patient_id = ?, identity_source = ?, "
+            self._run('UPDATE visits SET patient_id = ?, identity_source = ?, '
                       "vitals_summary = ?, outcome = 'dispense', drawer_id = ?, medicine = ? "
-                      "WHERE id = ?",
+                      'WHERE id = ?',
                       (str(patient_id), str(identity_source), str(summary), int(drawer_id),
                        medicine, visit_id))
             self._approval_seq += 1
