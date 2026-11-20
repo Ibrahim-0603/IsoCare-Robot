@@ -4,10 +4,14 @@
 with no ROS at all. The ROS node (app_bridge.py) passes in a function that calls /mission/start.
 """
 
+import asyncio
+import json
+from pathlib import Path
 import time
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.staticfiles import StaticFiles
 from isocare_app import app_core as ac
 from pydantic import BaseModel
 
@@ -175,5 +179,28 @@ def create_app(core, start_visit, beds, static_dir=None, clock=time.time, poll_s
         """Say which medicine the nurse loaded into a drawer."""
         _guard(core.set_drawer_label, drawer_id, body.medicine)
         return core.drawer_labels()
+
+    @app.websocket('/ws')
+    async def live(websocket: WebSocket):
+        """Push the snapshot to the page whenever it changes."""
+        await websocket.accept()
+        last = None
+        try:
+            while True:
+                payload = json.dumps(core.snapshot(), sort_keys=True)
+                if payload != last:
+                    await websocket.send_text(payload)
+                    last = payload
+                try:
+                    # Waiting on receive (instead of sleeping) notices a closed connection.
+                    await asyncio.wait_for(websocket.receive_text(), timeout=poll_s)
+                except asyncio.TimeoutError:
+                    continue
+        except (WebSocketDisconnect, RuntimeError):
+            return
+
+    if static_dir is not None and Path(static_dir).is_dir():
+        # Mounted last, so the /api and /ws routes above win.
+        app.mount('/', StaticFiles(directory=str(static_dir), html=True), name='static')
 
     return app

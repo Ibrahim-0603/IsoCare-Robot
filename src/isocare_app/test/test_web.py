@@ -180,3 +180,35 @@ def test_drawer_labels(env):
     assert labels[1] == {'drawer_id': 1, 'medicine': 'paracetamol'}
     assert env.client.get('/api/drawer-labels').json() == labels
     assert env.client.put('/api/drawer-labels/7', json={'medicine': 'x'}).status_code == 404
+
+
+# ----------------------------------------------------------------------
+# Live updates and static pages
+# ----------------------------------------------------------------------
+
+def test_websocket_sends_the_snapshot_and_then_every_change(env):
+    """The page gets the state at once, and again whenever something changes."""
+    with env.client.websocket_connect('/ws') as socket:
+        assert socket.receive_json()['mission_state'] == 'IDLE'
+        env.core.set_mission_state('GO_TO_BED', 1.0)
+        assert socket.receive_json()['mission_state'] == 'GO_TO_BED'
+        env.core.request_alert('A', 'blocked', 2.0)
+        assert socket.receive_json()['alerts'][0]['reason'] == 'blocked'
+
+
+def test_static_pages_are_served_and_the_api_still_wins(tmp_path):
+    """index.html is the home page, other files are served, /api is not shadowed."""
+    (tmp_path / 'index.html').write_text('<h1>IsoCare</h1>')
+    (tmp_path / 'app.js').write_text('// js')
+    env = Env(static_dir=tmp_path)
+    assert 'IsoCare' in env.client.get('/').text
+    assert env.client.get('/app.js').status_code == 200
+    assert env.client.get('/api/beds').json() == {'beds': ['A', 'B']}
+    assert env.client.get('/nope.png').status_code == 404
+
+
+def test_missing_static_folder_is_skipped(tmp_path):
+    """No static folder means no pages, but the API still works."""
+    env = Env(static_dir=tmp_path / 'missing')
+    assert env.client.get('/').status_code == 404
+    assert env.client.get('/api/beds').status_code == 200
