@@ -4,15 +4,24 @@ The `isocare_app` package serves the nurse's web page from the robot computer: s
 to a bed, approve or deny dispensing, get alerts, register patients, keep the visit log.
 Design: `idea_ISOCARE.MD`. Build plan: `Docs/superpowers/plans/2026-11-20-isocare-nurse-app.md`.
 
+Status: written from the code. The ROS node, the launch file and the end-to-end run on the robot
+(ROS 2 and a phone) have not been run yet; the page's scripts were tried in a browser against a
+mock server, not yet against the dev server (see below).
+
 ## Install
 
 ```
 sudo apt install python3-fastapi python3-uvicorn python3-websockets python3-httpx python3-pytest
+source /opt/ros/jazzy/setup.bash
 cd ~/isocare_ws
-colcon build --symlink-install --packages-select isocare_app 2>&1 | head -20   # read the top for "Failed to parse"
+colcon build --symlink-install --packages-select isocare_app
 source install/setup.bash
 ros2 pkg executables isocare_app        # must list app_bridge
 ```
+
+`--packages-select isocare_app` skips `isocare_interfaces`, so this assumes the robot workspace
+was already built once with a plain `colcon build` and that ROS 2 Jazzy is sourced (first
+`source` line above). Read the top of the build output for "Failed to parse ROS package manifest".
 
 `python3-websockets` is not optional. uvicorn serves the live page (`/ws`) only if `websockets`
 (or `wsproto`) is installed, and a plain `pip install uvicorn` has neither. Without it the REST
@@ -26,11 +35,23 @@ error at startup that names the fix (`sudo apt install python3-websockets`, or
 ros2 launch isocare_bringup robot.launch.py use_app:=true
 ```
 
-The page is at `http://<laptop address>:8080/`. Set another port or bed list with
-`ros2 run isocare_app app_bridge --ros-args -p port:=8081 -p "beds:=['A','B']"`. The bed ids
-must match the marker names in `src/isocare_bringup/config/markers.yaml`. The other parameters
-are `host` (default `0.0.0.0`), `db_path`, `static_dir`, `start_timeout_s` (how long to wait for
-`/mission/start`, default 5.0) and `poll_s` (WebSocket change check, default 0.3).
+The page is at `http://<laptop address>:8080/`. The launch file starts `app_bridge` itself with
+`parameters=[{'port': 8080, 'beds': ['A', 'B']}]`. To change the port or the bed list under the
+launch file, edit that line of the `app_bridge` Node in
+`src/isocare_bringup/launch/robot.launch.py`. The bed ids must match the marker names in
+`src/isocare_bringup/config/markers.yaml`.
+
+Do not start a second `app_bridge` next to the launch file: it would clash on the port and
+serve the same approval and alert actions twice. The `-p` flags below are for a STANDALONE node,
+used instead of `use_app:=true` and never alongside it:
+
+```
+ros2 run isocare_app app_bridge --ros-args -p port:=8081 -p "beds:=['A','B']"
+```
+
+The parameters are `host` (default `0.0.0.0`), `port` (an integer, default 8080), `db_path`,
+`beds`, `static_dir`, `start_timeout_s` (how long to wait for `/mission/start`, default 5.0) and
+`poll_s` (WebSocket change check, default 0.3).
 
 With `use_app:=true` the launch file never starts the approval and alert stubs: if you also pass
 `use_stubs:=true`, `demo_stubs` starts with `skip:=['approval','alert']`, so the nurse page is the
@@ -76,7 +97,7 @@ nurse has to keep the screen on herself (set the phone's screen timeout to the l
 
 ## Data
 
-The database is the file `~/isocare_app.db` (change it with `-p db_path:=/path/file.db`). To back
+The database is the file `~/isocare_app.db` (change it with `-p db_path:=/path/file.db` on a standalone node, or add `'db_path': '/path/file.db'` to the launch file's `app_bridge` parameters). To back
 it up copy the file. To start clean for a rehearsal, stop the node and delete the file. The decision
 engine's dose history is separate (`ros2 run isocare_decision clear_dose_history`).
 
@@ -101,7 +122,13 @@ stops (`--db` keeps it in a file). The dev server needs `websockets` too.
 
 ```
 cd src/isocare_app && python3 -m pytest test/test_app_core.py test/test_web.py -q
-colcon test --packages-select isocare_app     # adds the flake8 and pep257 checks
+```
+
+From the workspace root (adds the flake8 and pep257 checks):
+
+```
+cd ~/isocare_ws
+colcon test --packages-select isocare_app
 ```
 
 ## What the log can and cannot hold
