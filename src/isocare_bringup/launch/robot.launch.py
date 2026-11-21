@@ -3,7 +3,7 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
@@ -32,8 +32,8 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'use_app', default_value='false',
             description='Also start app_bridge: the nurse web page, approvals, alerts and the '
-                        'visit log. Do not run the demo_stubs approval and alert servers at '
-                        'the same time'),
+                        'visit log. With use_stubs:=true, demo_stubs then skips its approval '
+                        'and alert stubs automatically'),
         DeclareLaunchArgument(
             'marker_file',
             default_value=PathJoinSubstitution(
@@ -78,7 +78,19 @@ def generate_launch_description():
             executable='demo_stubs',
             name='demo_stubs',
             output='screen',
-            condition=IfCondition(use_stubs),
+            condition=IfCondition(PythonExpression(
+                ["'", use_stubs, "'.lower() == 'true' and '", use_app, "'.lower() != 'true'"])),
+        ),
+        # With the nurse app running, the stubs must never answer approvals or alerts: the stub
+        # approves by default, so a drawer could unlock without the nurse.
+        Node(
+            package='isocare_mission',
+            executable='demo_stubs',
+            name='demo_stubs',
+            output='screen',
+            condition=IfCondition(PythonExpression(
+                ["'", use_stubs, "'.lower() == 'true' and '", use_app, "'.lower() == 'true'"])),
+            parameters=[{'skip': ['approval', 'alert']}],
         ),
         Node(
             package='isocare_decision', 
