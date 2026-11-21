@@ -13,6 +13,14 @@ function toLocalInput(sec) {
 
 const fromLocalInput = (text) => (text ? new Date(text).getTime() / 1000 : null);
 
+// Unsaved nurse notes, by visit id, so a reload never loses typed text.
+const logDrafts = {};
+
+/** Shown when nothing has ever loaded, instead of an empty list that would look true. */
+function loadFailed(root) {
+  setChildren(root, h('p', { class: 'muted' }, 'Could not load the data. Check the connection.'));
+}
+
 function field(label, input) {
   return h('div', {}, h('label', {}, label), input);
 }
@@ -49,13 +57,14 @@ function patientForm(patient, onSaved) {
     beds.map((b) => h('option', { value: b }, `Bed ${b}`)));
   const admitted = h('input', { type: 'datetime-local',
     value: editing ? toLocalInput(patient.admitted_at) : '' });
+  const initialAdmitted = admitted.value;   // send the time back only if the nurse changed it
   const save = h('button', { class: 'btn accept', type: 'button' },
     editing ? 'Save changes' : 'Register patient');
   save.addEventListener('click', () => saving(save, async () => {
     const body = {
       name: name.value, age: age.value === '' ? null : Number(age.value),
       phone: phone.value, allergies: allergies.value, bed_id: bed.value,
-      admitted_at: fromLocalInput(admitted.value),
+      admitted_at: admitted.value !== initialAdmitted ? fromLocalInput(admitted.value) : null,
     };
     if (editing) {
       if (body.age === null) delete body.age;
@@ -78,13 +87,21 @@ function patientForm(patient, onSaved) {
 function patientsView() {
   const root = h('div', {});
   let editingId = null;
+  let seq = 0;
+  let rendered = false;
   async function load() {
-    let patients = [];
+    const mine = ++seq;
+    let patients;
     try {
       patients = await api('GET', '/api/patients');
     } catch (err) {
+      if (mine !== seq) return;
       toast(err.message, true);
+      if (!rendered) loadFailed(root);
+      return;
     }
+    if (mine !== seq) return;
+    rendered = true;
     const editing = patients.find((p) => p.id === editingId) || null;
     setChildren(
       root,
@@ -114,8 +131,16 @@ function patientsView() {
 // ---------------------------------------------------------------------------
 
 function visitCard(visit, patients) {
-  const complaint = h('textarea', { 'aria-label': 'Complaint', value: visit.complaint });
-  const diagnosis = h('textarea', { 'aria-label': 'Doctor diagnosis', value: visit.diagnosis });
+  const draft = logDrafts[visit.id];
+  const complaint = h('textarea', { 'aria-label': 'Complaint',
+    value: draft ? draft.complaint : visit.complaint });
+  const diagnosis = h('textarea', { 'aria-label': 'Doctor diagnosis',
+    value: draft ? draft.diagnosis : visit.diagnosis });
+  const remember = () => {
+    logDrafts[visit.id] = { complaint: complaint.value, diagnosis: diagnosis.value };
+  };
+  complaint.addEventListener('input', remember);
+  diagnosis.addEventListener('input', remember);
   const attach = visit.patient_id ? null : h('select', { 'aria-label': 'Attach to patient' },
     h('option', { value: '' }, '(attach to a patient…)'),
     patients.map((p) => h('option', { value: p.id }, `${p.name} (${p.id})`)));
@@ -124,6 +149,11 @@ function visitCard(visit, patients) {
     const body = { complaint: complaint.value, diagnosis: diagnosis.value };
     if (attach && attach.value) body.patient_id = attach.value;
     await api('PUT', `/api/visits/${visit.id}`, body);
+    // Forget the draft only if the nurse did not type more while the save was running.
+    const kept = logDrafts[visit.id];
+    if (kept && kept.complaint === body.complaint && kept.diagnosis === body.diagnosis) {
+      delete logDrafts[visit.id];
+    }
   }, 'Notes saved'));
   const who = visit.patient_id
     ? `${visit.patient_name || 'unknown patient'} (${visit.patient_id})` : 'patient not identified';
@@ -153,16 +183,24 @@ function logView() {
   const root = h('div', {});
   let filter = '';
   let lastKey = '';
+  let seq = 0;
+  let rendered = false;
   async function load() {
-    let patients = [];
-    let visits = [];
+    const mine = ++seq;
+    let patients;
+    let visits;
     try {
       patients = await api('GET', '/api/patients');
       const query = filter ? `?patient_id=${encodeURIComponent(filter)}&limit=50` : '?limit=50';
       visits = await api('GET', `/api/visits${query}`);
     } catch (err) {
+      if (mine !== seq) return true;
       toast(err.message, true);
+      if (!rendered) loadFailed(root);
+      return false;
     }
+    if (mine !== seq) return true;
+    rendered = true;
     const picker = h('select', { 'aria-label': 'Show visits of', value: filter,
       onchange: (event) => { filter = event.target.value; load(); } },
     h('option', { value: '' }, 'All patients'),
@@ -172,13 +210,17 @@ function logView() {
       h('div', { class: 'card' }, field('Show visits of', picker)),
       visits.length ? visits.map((v) => visitCard(v, patients))
         : h('p', { class: 'muted' }, 'No visits yet.'));
+    return true;
   }
   const refresh = () => {
-    // Reload when the robot starts or ends a visit, but never while the nurse is typing.
-    const key = snap ? `${snap.mission_state}:${snap.visit ? snap.visit.id : ''}` : '';
+    // Reload when the robot starts or ends a visit, but never while the nurse is typing
+    // and never while disconnected (so a reload still happens after reconnecting).
+    if (!snap) return;
+    const key = `${snap.mission_state}:${snap.visit ? snap.visit.id : ''}`;
     if (key === lastKey || root.contains(document.activeElement)) return;
     lastKey = key;
-    load();
+    // A failed load must be retried on the next message, not wait for the key to change.
+    load().then((ok) => { if (!ok && lastKey === key) lastKey = ''; });
   };
   load();
   return { root, refresh };
@@ -190,13 +232,21 @@ function logView() {
 
 function drawersView() {
   const root = h('div', {});
+  let seq = 0;
+  let rendered = false;
   async function load() {
-    let labels = [];
+    const mine = ++seq;
+    let labels;
     try {
       labels = await api('GET', '/api/drawer-labels');
     } catch (err) {
+      if (mine !== seq) return;
       toast(err.message, true);
+      if (!rendered) loadFailed(root);
+      return;
     }
+    if (mine !== seq) return;
+    rendered = true;
     setChildren(
       root,
       h('div', { class: 'card' },
