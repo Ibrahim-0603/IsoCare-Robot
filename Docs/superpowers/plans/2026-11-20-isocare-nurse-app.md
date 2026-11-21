@@ -22,7 +22,7 @@
 - Latched topics (`/mission/state`, `/drawer/status`, `/esp_status`) use QoS RELIABLE + TRANSIENT_LOCAL, depth 1.
 - Style (checked by the ament flake8/pep257 tests): 99 columns, single quotes, Google import order, a docstring on everything.
 - Database rules: the robot only writes its own columns and never overwrites the nurse's (`complaint`, `diagnosis`); rows are never hard-deleted; edits are timestamped.
-- Python packages: `fastapi` and `uvicorn` at runtime, `httpx` for the API tests. Code must work with both pydantic v1 and v2 (Ubuntu 24.04's apt packages ship pydantic 1.10): use `Optional[...] = None` fields and read attributes directly, never `.dict()` or `.model_dump()`.
+- Python packages: `fastapi` and `uvicorn` at runtime, plus **`websockets`** (uvicorn cannot serve `/ws` without `websockets` or `wsproto`; a plain `pip install uvicorn` has neither, and the page then stays on "not connected"), and `httpx` for the API tests. Code must work with both pydantic v1 and v2 (Ubuntu 24.04's apt packages ship pydantic 1.10): use `Optional[...] = None` fields and read attributes directly, never `.dict()` or `.model_dump()`.
 - Git: one commit per task on the current branch. Do not push or merge. End each commit message with the attribution lines given in the session's system reminder, if there is one.
 - Deadline: feature freeze **Sun Nov 22, 2026**. Tasks 1 to 6 are the core; Task 7 is documentation and the end-to-end run.
 
@@ -43,15 +43,15 @@ So expect Tasks 2, 3 and 4 to need small fixes the first time they run. The expe
 Windows dev machine (Git Bash), for Tasks 1 to 3, 5 and 6:
 
 ```bash
-python -m pip install fastapi uvicorn httpx pytest flake8 pydocstyle
-python -c "import fastapi, uvicorn, httpx, pytest; print('fastapi', fastapi.__version__)"
+python -m pip install fastapi uvicorn websockets httpx pytest flake8 pydocstyle
+python -c "import fastapi, uvicorn, websockets, httpx, pytest; print('fastapi', fastapi.__version__)"
 ```
 
 Ubuntu 24.04 ROS machine, for Tasks 4 and 7 (apt versions are fine, the code supports them):
 
 ```bash
-sudo apt install python3-fastapi python3-uvicorn python3-httpx python3-pytest
-python3 -c "import fastapi, uvicorn, httpx; print('fastapi', fastapi.__version__)"
+sudo apt install python3-fastapi python3-uvicorn python3-websockets python3-httpx python3-pytest
+python3 -c "import fastapi, uvicorn, websockets, httpx; print('fastapi', fastapi.__version__)"
 ```
 
 Expected: a version line and no traceback. Do not add these packages to `package.xml`: a rosdep key that does not exist would break `rosdep install` for everyone.
@@ -3160,7 +3160,7 @@ Design: `idea_ISOCARE.MD`. Build plan: `Docs/superpowers/plans/2026-11-20-isocar
 ## Install
 
 ```
-sudo apt install python3-fastapi python3-uvicorn python3-httpx python3-pytest
+sudo apt install python3-fastapi python3-uvicorn python3-websockets python3-httpx python3-pytest
 cd ~/isocare_ws
 colcon build --symlink-install --packages-select isocare_app 2>&1 | head -20   # read the top for "Failed to parse"
 source install/setup.bash
@@ -3177,13 +3177,24 @@ The page is at `http://<laptop address>:8080/`. Set another port or bed list wit
 `ros2 run isocare_app app_bridge --ros-args -p port:=8081 -p "beds:=['A','B']"`. The bed ids
 must match the marker names in `src/isocare_bringup/config/markers.yaml`.
 
-With `use_app:=true` do not also start the `demo_stubs` approval and alert servers. To test the
-app next to stubs for everything else:
+With `use_app:=true` the launch file never starts the approval and alert stubs: if you also pass
+`use_stubs:=true`, `demo_stubs` starts with `skip:=['approval','alert']`, so the nurse page is the
+only server of `/nurse/approval` and `/nurse/alert` (a stub would approve by itself and dispense
+without a nurse). To test the app next to stubs for everything else, either:
+
+```
+ros2 launch isocare_bringup robot.launch.py use_stubs:=true use_app:=true
+```
+
+or start the stubs by hand (the navigator stub is only available this way):
 
 ```
 ros2 launch isocare_bringup robot.launch.py use_stubs:=false use_app:=true
 ros2 run isocare_mission demo_stubs --ros-args -p stub_nav:=true -p skip:="['approval','alert']"
 ```
+
+Before anything else, check that exactly one node serves the approval action:
+`ros2 action info /nurse/approval` must list one action server.
 
 ## Open it on the nurse's phone
 
