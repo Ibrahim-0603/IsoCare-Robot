@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IsoCare</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">IsoCare</div>
+    <div id="robot-pill" class="pill" role="status">connecting…</div>
+    <button id="enable-alerts" class="btn small" type="button">Enable alerts</button>
+  </header>
+  <nav class="tabs" aria-label="Screens">
+    <a href="#dashboard" data-view="dashboard">Dashboard</a>
+  </nav>
+  <main id="view"></main>
+  <div id="overlay" class="overlay" hidden></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>
