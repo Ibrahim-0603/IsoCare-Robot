@@ -83,7 +83,8 @@ def _given(body, names):
     return {name: getattr(body, name) for name in names if getattr(body, name) is not None}
 
 
-def create_app(core, start_visit, beds, static_dir=None, clock=time.time, poll_s=0.3):
+def create_app(core, start_visit, beds, static_dir=None, clock=time.time, poll_s=0.3,
+               keepalive_s=5.0):
     """Build the FastAPI app.
 
     core         the AppCore holding the database and the waiting requests
@@ -92,6 +93,7 @@ def create_app(core, start_visit, beds, static_dir=None, clock=time.time, poll_s
     static_dir   folder with index.html, app.js and style.css (skipped if None or missing)
     clock        function returning epoch seconds (tests pass a fixed one)
     poll_s       how often the WebSocket looks for a change
+    keepalive_s  resend the unchanged snapshot this often, so the page can tell a dead link
     """
     app = FastAPI(title='IsoCare nurse app')
     bed_list = [str(bed) for bed in beds]
@@ -185,12 +187,14 @@ def create_app(core, start_visit, beds, static_dir=None, clock=time.time, poll_s
         """Push the snapshot to the page whenever it changes."""
         await websocket.accept()
         last = None
+        last_sent = 0.0
         try:
             while True:
                 payload = json.dumps(core.snapshot(), sort_keys=True)
-                if payload != last:
+                if payload != last or time.monotonic() - last_sent >= keepalive_s:
                     await websocket.send_text(payload)
                     last = payload
+                    last_sent = time.monotonic()
                 try:
                     # Waiting on receive (instead of sleeping) notices a closed connection.
                     await asyncio.wait_for(websocket.receive_text(), timeout=poll_s)

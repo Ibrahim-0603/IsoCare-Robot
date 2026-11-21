@@ -17,13 +17,14 @@ import pytest
 class Env:
     """A core, a scripted start_visit and a test client on one app."""
 
-    def __init__(self, static_dir=None):
+    def __init__(self, static_dir=None, keepalive_s=5.0):
         """Build the app with beds A and B, a fixed clock and a fast WebSocket poll."""
         self.core = ac.AppCore(':memory:', now=0.0)
         self.started = []                       # bed ids start_visit was called with
         self.answer = (True, 'state is GO_TO_BED')
         self.app = web.create_app(self.core, self._start_visit, ['A', 'B'],
-                                  static_dir=static_dir, clock=lambda: 100.0, poll_s=0.02)
+                                  static_dir=static_dir, clock=lambda: 100.0, poll_s=0.02,
+                                  keepalive_s=keepalive_s)
         self.client = TestClient(self.app)
 
     def _start_visit(self, bed_id):
@@ -194,6 +195,15 @@ def test_websocket_sends_the_snapshot_and_then_every_change(env):
         assert socket.receive_json()['mission_state'] == 'GO_TO_BED'
         env.core.request_alert('A', 'blocked', 2.0)
         assert socket.receive_json()['alerts'][0]['reason'] == 'blocked'
+
+
+def test_websocket_repeats_the_snapshot_as_a_keepalive():
+    """With nothing changing, the page still hears from the server (it can spot a dead link)."""
+    env = Env(keepalive_s=0.05)
+    with env.client.websocket_connect('/ws') as socket:
+        first = socket.receive_json()
+        second = socket.receive_json()
+    assert first == second
 
 
 def test_static_pages_are_served_and_the_api_still_wins(tmp_path):

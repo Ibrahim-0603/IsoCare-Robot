@@ -39,6 +39,12 @@ let audioCtx = null;
 let wakeLock = null;
 let attentionTimer = null;
 let toastTimer = null;
+let socket = null;           // the one live WebSocket, or null while reconnecting
+let reconnectTimer = null;   // the one pending reconnect, or null
+let watchdogTimer = null;    // the one staleness check, started once in init()
+let lastMessage = 0;         // Date.now() of the last WebSocket message
+
+const STALE_MS = 12000;      // the server sends a snapshot at least every 5 s
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -105,6 +111,8 @@ const fmtTime = (sec) => (sec ? new Date(sec * 1000).toLocaleString() : '—');
 
 function beep() {
   if (!audioCtx) return;
+  // A context the browser suspended (tab in the background) stays silent until resumed.
+  if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
   const osc = audioCtx.createOscillator();
   const gain = audioCtx.createGain();
   osc.frequency.value = 880;
@@ -145,6 +153,9 @@ async function enableAlerts() {
   } catch (err) { /* sound still works; the wake lock needs https or localhost */ }
   button.textContent = 'Alerts on';
   button.disabled = true;
+  if (audioCtx && audioCtx.state === 'running') {
+    for (const hint of document.querySelectorAll('.sound-hint')) hint.remove();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -152,14 +163,41 @@ async function enableAlerts() {
 // ---------------------------------------------------------------------------
 
 function connect() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-  const socket = new WebSocket(`${scheme}://${location.host}/ws`);
-  socket.onmessage = (event) => { snap = JSON.parse(event.data); onSnapshot(); };
-  socket.onclose = () => {
-    snap = null;
-    updateHeader();
-    setTimeout(connect, 1500);
+  const mine = new WebSocket(`${scheme}://${location.host}/ws`);
+  socket = mine;
+  lastMessage = Date.now();
+  mine.onmessage = (event) => {
+    lastMessage = Date.now();
+    snap = JSON.parse(event.data);
+    onSnapshot();
   };
+  mine.onclose = () => connectionLost(mine);
+}
+
+/** Runs once per socket, whether the browser or the watchdog noticed; then reconnects. */
+function connectionLost(closed) {
+  if (socket !== closed) return;
+  socket = null;
+  snap = null;
+  updateHeader();
+  if (currentView && currentView.refresh) currentView.refresh();
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(connect, 1500);
+}
+
+/** A dead Wi-Fi link can leave the socket "open" for minutes: drop it when it goes quiet. */
+function startWatchdog() {
+  if (watchdogTimer) return;
+  watchdogTimer = setInterval(() => {
+    if (socket && socket.readyState === WebSocket.OPEN && Date.now() - lastMessage > STALE_MS) {
+      const stale = socket;
+      stale.close();
+      connectionLost(stale);   // do not wait for the close handshake of a dead link
+    }
+  }, 2000);
 }
 
 function onSnapshot() {
@@ -208,8 +246,10 @@ function updateOverlay() {
 }
 
 function soundHint() {
-  return audioCtx ? null
-    : h('p', { class: 'box warn' }, 'Sound is off. Tap “Enable alerts” at the top of the page.');
+  if (audioCtx && audioCtx.state === 'running') return null;
+  return h('div', { class: 'box warn sound-hint' },
+    h('p', {}, 'Sound is off, so you will not hear new alerts.'),
+    h('button', { class: 'btn', type: 'button', onclick: enableAlerts }, 'Enable sound'));
 }
 
 function alertCard(alert) {
@@ -365,6 +405,7 @@ async function init() {
   }
   show(location.hash.slice(1));
   connect();
+  startWatchdog();
 }
 
 init();

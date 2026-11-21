@@ -19,6 +19,7 @@ Parameters (change them with --ros-args -p name:=value):
     poll_s           seconds between WebSocket change checks (default 0.3)
 """
 
+import importlib.util
 import os
 import threading
 import time
@@ -89,6 +90,11 @@ class AppBridge(Node):
 
     def _start_web(self):
         """Run uvicorn in a background thread."""
+        if not any(importlib.util.find_spec(name) for name in ('websockets', 'wsproto')):
+            self.get_logger().error(
+                'no WebSocket library found (websockets or wsproto): the nurse page will NOT '
+                'receive live approvals or alerts, only the REST API works. Fix: '
+                'sudo apt install python3-websockets (or pip install websockets), then restart.')
         static_dir = str(self.get_parameter('static_dir').value)
         if not static_dir:
             static_dir = os.path.join(get_package_share_directory('isocare_app'), 'static')
