@@ -12,7 +12,7 @@ The ROS packages only build/run on Ubuntu + ROS 2 (not native Windows). The `*_c
 
 ## Layout
 
-- `src/` — the colcon workspace packages: `isocare_interfaces` (CMake; actions/msgs/srvs), `isocare_serial`, `isocare_navigation`, `isocare_mission`, `isocare_decision`, `isocare_bringup` (launch + `markers.yaml`).
+- `src/` — the colcon workspace packages: `isocare_interfaces` (CMake; actions/msgs/srvs), `isocare_serial`, `isocare_navigation`, `isocare_mission`, `isocare_decision`, `isocare_app` (nurse web page + visit log; `app_core.py` and `web.py` run without ROS), `isocare_bringup` (launch + `markers.yaml`).
 - `Firmware/IsoCare/` — PlatformIO ESP32 project (`upesy_wroom`, Arduino framework). `src/main.cpp` is still a hello-world stub.
 - `tools/` — `fake_esp32.py` (plays the ESP32 side of the protocol, incl. safety rules) and `test_*_with_fake.py` harnesses.
 - `Docs/` — design docs. `AI`/`App` are empty placeholders (`git.keep`).
@@ -27,6 +27,8 @@ ros2 pkg executables <pkg>                     # verify the package was really b
 colcon test --packages-select <pkg>            # includes flake8 / pep257 / copyright tests
 python3 -m pytest src/isocare_decision/test/test_decision_core.py        # one file, no ROS needed
 python3 -m pytest src/isocare_mission/test/test_mission_core.py -k <name> # one test
+cd src/isocare_app && python3 -m pytest test/test_app_core.py test/test_web.py  # nurse app, needs fastapi, uvicorn, websockets, httpx
+python3 tools/app_dev_server.py                # nurse page with a fake robot, no ROS (see Docs/APP_SETUP.md)
 ```
 
 **Gotcha:** a package whose `package.xml` fails to parse is silently skipped by `colcon build` even when it prints "Finished". Look for `Failed to parse ROS package manifest`. Launch/config files must also be listed via a `glob` in `setup.py` `data_files`.

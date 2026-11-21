@@ -1,6 +1,6 @@
 # IsoCare: the idea and the plan for the nurse app
 
-**Status:** brainstorm output, draft v1 (Nov 20, 2026). Not final until the team has read it.
+**Status:** brainstorm output, draft v1 (Nov 20, 2026). Not final until the team has read it. The build plan is in `Docs/superpowers/plans/2026-11-20-isocare-nurse-app.md`.
 **Author of this part:** Youssef Eslam (software: nurse interface, data, alerts).
 **Deadlines:** feature freeze **Sun Nov 22**, demo **Mon Dec 7** (date still to be confirmed).
 
@@ -112,7 +112,7 @@ Why this approach and not the others: **one node with a built-in server** is the
 
 - **`patients`**: `id` (what the QR holds, for example `P001`), `name`, `age`, `phone`, `allergies`, `bed_id`, `admitted_at` (entered by the nurse, default now), `updated_at`. Owned by the nurse.
 - **`visits`**, one row per robot visit:
-  - *Filled by the robot:* `started_at`, `ended_at`, `bed_id`, `patient_id`, `identity_source` (`qr`, `nurse` or `previous`), `vitals_summary` (text, for example "HR 72, SpO2 98, 38.6 C"), `outcome` (dispense, hold or unreliable), `drawer_id`, `medicine`, `approval` (approved, denied, timeout or none), `dispensed` (true only if the drawer limit switch really opened), `end_state`, `reason`.
+  - *Filled by the robot:* `started_at`, `ended_at`, `bed_id`, `patient_id`, `identity_source` (`qr`, `nurse` or `previous`), `vitals_summary` (text, for example "HR 72, SpO2 98, 38.6 C"), `outcome` (`dispense` when an approval was requested, otherwise empty: a hold or an unreliable reading shows up only in `reason`), `drawer_id`, `medicine`, `approval` (approved, denied, cancelled or none), `dispensed` (true only if the drawer limit switch really opened), `end_state`, `reason`.
   - *Filled by the nurse, editable any time:* `complaint`, `diagnosis` (the doctor's diagnosis, typed by the nurse).
 - **`alerts`**: `time`, `visit_id`, `bed_id`, `reason`, `acknowledged_at`.
 - **`drawer_labels`**: `drawer_id` 0 to 2 -> medicine name. The action result only carries a drawer number, so the nurse sets which medicine she loaded in each drawer.
@@ -124,16 +124,17 @@ Rules: the robot only writes its own columns and never overwrites the nurse's fi
 ## 7. Screens
 
 1. **Dashboard:** robot state, battery and E-stop from `/esp_status`, and the "send to bed" form.
-2. **Alert and approval overlay:** full screen, sound and vibration, shows bed, patient, drawer and readings, with Accept, Deny and Acknowledge. If two phones are open, the first answer wins and the other shows "already answered".
+2. **Alert and approval overlay:** full screen, sound and vibration, shows bed, patient, drawer and readings, with Accept, Deny and Acknowledge. If two phones are open, the first answer wins and the other shows "already answered". Vibration works in Chrome on Android only, and the screen-awake request needs https or localhost, so on plain http the nurse keeps her screen on herself.
 3. **Patients:** register, edit and look up patients, set the bed and allergies.
 4. **Visit log:** history per patient with the robot's columns shown read-only and the nurse's columns (complaint, diagnosis) editable. Includes the drawer labels settings.
 
 ## 8. Failure handling and testing
 
 **Failure handling**
-- Nurse never answers an approval: after 300 s `mission_manager` cancels the goal, the page closes the dialog and the visit logs `approval = timeout`.
+- Nurse never answers an approval: after 300 s `mission_manager` cancels the goal, the page closes the dialog and the visit logs `approval = cancelled` (the manager also cancels when a visit is aborted).
 - Page closed or phone asleep: the alert stays pending and is shown again when a page connects. The alert action keeps waiting, so the robot does not go home.
-- Database write fails: the action result still goes back first (the safety flow comes first). The dashboard shows the error and the visit is marked "not logged".
+- Dead connection: the server resends the state every 5 s, and the page reconnects by itself after 12 s without a message, so a half-open Wi-Fi link cannot leave an old "idle" screen up for long. If uvicorn has no WebSocket library the page cannot receive live updates at all; `app_bridge` logs an error at startup in that case (see `Docs/APP_SETUP.md`).
+- Database write fails: an approval request is answered `approved = false` with the error as the reason (nothing is dispensed), and an alert is answered `acknowledged = false`, which `mission_manager` already treats as "alert not delivered". The error is written to the node log.
 - Robot busy: the message from `/mission/start` is shown to the nurse as it is.
 - The QR id is not in the database: the page asks the nurse to register or pick the patient.
 
