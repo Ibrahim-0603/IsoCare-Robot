@@ -10,6 +10,7 @@ re-entrant lock. A waiting request is a `Pending` object: the action server wait
 server resolves it, and the first answer wins.
 """
 
+import math
 import sqlite3
 import threading
 
@@ -27,6 +28,10 @@ FAILED_END = 'failed'
 INTERRUPTED = 'interrupted'
 
 DRAWER_COUNT = 3
+
+MAX_AGE = 150
+MAX_ADMITTED_AT = 4102444800.0          # 1 January 2100: anything later is a typing mistake
+MAX_VISITS = 1000                       # most visits one request may ask for
 
 PATIENT_FIELDS = ('name', 'age', 'phone', 'allergies', 'bed_id', 'admitted_at')
 
@@ -79,6 +84,10 @@ CREATE TABLE IF NOT EXISTS drawer_labels (
 
 class DuplicateError(ValueError):
     """A patient with this id already exists."""
+
+
+class ConflictError(ValueError):
+    """The change clashes with what is already stored (a visit that already has a patient)."""
 
 
 class NotFoundError(KeyError):
@@ -136,7 +145,9 @@ class AppCore:
         self._saw_alert = False             # did the current visit go through ALERT?
         self._approvals = {}                # id -> Pending
         self._alerts = {}                   # alert row id -> Pending
-        self._approval_seq = 0
+        # Approval ids must never repeat across node restarts: a phone that slept through a
+        # relaunch would otherwise show an old request under the id of a new one.
+        self._approval_seq = int(now * 1000)
         for drawer_id in range(DRAWER_COUNT):
             self._run('INSERT OR IGNORE INTO drawer_labels (drawer_id, medicine) VALUES (?, ?)',
                       (drawer_id, ''))
@@ -180,13 +191,15 @@ class AppCore:
         if not name:
             raise ValueError('name is required')
         age = self._check_age(age)
+        if admitted_at is not None:
+            admitted_at = self._check_admitted_at(admitted_at)
         with self._lock:
             if self.get_patient(patient_id) is not None:
                 raise DuplicateError(f'patient {patient_id} already exists')
             self._run('INSERT INTO patients (id, name, age, phone, allergies, bed_id, '
                       'admitted_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
                       (patient_id, name, age, str(phone).strip(), str(allergies).strip(),
-                       str(bed_id).strip(), now if admitted_at is None else float(admitted_at),
+                       str(bed_id).strip(), now if admitted_at is None else admitted_at,
                        now, now))
         return self.get_patient(patient_id)
 
@@ -207,7 +220,7 @@ class AppCore:
                 elif key == 'age':
                     value = self._check_age(value)
                 elif key == 'admitted_at':
-                    value = float(value)
+                    value = self._check_admitted_at(value)
                 else:
                     value = str(value).strip()
                 clean[key] = value
@@ -227,13 +240,37 @@ class AppCore:
 
     @staticmethod
     def _check_age(age):
-        """Return the age as an int (or None); reject a negative one."""
-        if age is None or age == '':
+        """Return the age as an int from 0 to 150 (or None for no age); refuse anything else."""
+        if age is None or (isinstance(age, str) and not age.strip()):
             return None
-        age = int(age)
-        if age < 0:
-            raise ValueError('age must be 0 or more')
+        message = f'age must be a whole number from 0 to {MAX_AGE}'
+        if isinstance(age, bool):
+            raise ValueError(message)
+        if isinstance(age, float):
+            if not age.is_integer():
+                raise ValueError(message)
+            age = int(age)
+        try:
+            age = int(age.strip()) if isinstance(age, str) else int(age)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(message) from error
+        if not 0 <= age <= MAX_AGE:
+            raise ValueError(message)
         return age
+
+    @staticmethod
+    def _check_admitted_at(value):
+        """Return the admission time as a float (epoch seconds); refuse inf, NaN and nonsense."""
+        message = 'admitted_at must be a time in epoch seconds, after 1970 and before 2100'
+        if isinstance(value, bool):
+            raise ValueError(message)
+        try:
+            value = float(value)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(message) from error
+        if not math.isfinite(value) or not 0 < value < MAX_ADMITTED_AT:
+            raise ValueError(message)
+        return value
 
     # ------------------------------------------------------------------
     # Drawer labels
@@ -414,12 +451,16 @@ class AppCore:
     # ------------------------------------------------------------------
 
     def update_visit(self, visit_id, now, complaint=None, diagnosis=None, patient_id=None):
-        """Let the nurse fill complaint, diagnosis, or attach the visit to a patient.
+        """Let the nurse save complaint and diagnosis, and name the patient of an unnamed visit.
 
-        The robot's columns are never touched here.
+        A patient can be attached only to a visit that has none (the robot could not identify
+        anyone). If the visit already has a patient, the robot identified them and attaching a
+        different one raises ConflictError; sending the same id again changes nothing. The
+        robot's other columns are never touched here.
         """
         with self._lock:
-            if self._one('SELECT id FROM visits WHERE id = ?', (int(visit_id),)) is None:
+            visit = self._one('SELECT id, patient_id FROM visits WHERE id = ?', (int(visit_id),))
+            if visit is None:
                 raise NotFoundError(f'no visit {visit_id}')
             changes = {}
             if complaint is not None:
@@ -427,9 +468,14 @@ class AppCore:
             if diagnosis is not None:
                 changes['diagnosis'] = str(diagnosis).strip()
             if patient_id:
-                if self.get_patient(patient_id) is None:
-                    raise NotFoundError(f'no patient {patient_id}')
-                changes['patient_id'] = str(patient_id).strip()
+                patient_id = str(patient_id).strip()
+                current = visit['patient_id']
+                if current and current != patient_id:
+                    raise ConflictError('this visit already has a patient')
+                if not current:
+                    if self.get_patient(patient_id) is None:
+                        raise NotFoundError(f'no patient {patient_id}')
+                    changes['patient_id'] = patient_id
             if changes:
                 assignments = ', '.join(f'{key} = ?' for key in changes)
                 self._run(f'UPDATE visits SET {assignments}, notes_updated_at = ? WHERE id = ?',
@@ -445,7 +491,7 @@ class AppCore:
             sql += ' WHERE v.patient_id = ?'
             params.append(str(patient_id))
         sql += ' ORDER BY v.started_at DESC, v.id DESC LIMIT ?'
-        params.append(int(limit))
+        params.append(max(1, min(int(limit), MAX_VISITS)))
         return self._all(sql, params)
 
     # ------------------------------------------------------------------

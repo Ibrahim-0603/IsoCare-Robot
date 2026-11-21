@@ -5,8 +5,11 @@
 
 const OUTCOME_TAG = { completed: 'ok', alerted: 'warn', failed: 'bad', interrupted: 'bad' };
 
+/** Seconds since 1970 -> the text a datetime-local input wants; '' when there is no time. */
 function toLocalInput(sec) {
+  if (!Number.isFinite(sec) || sec === 0) return '';
   const date = new Date(sec * 1000);
+  if (Number.isNaN(date.getTime())) return '';
   date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
   return date.toISOString().slice(0, 16);
 }

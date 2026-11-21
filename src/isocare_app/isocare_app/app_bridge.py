@@ -42,6 +42,8 @@ import uvicorn
 LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                      durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
+WEB_START_TIMEOUT_S = 5.0       # how long the node waits for the web server to come up
+
 ESP_FLAGS = ('estop', 'watchdog', 'obstacle_slow', 'obstacle_stop', 'imu_fault',
              'vitals_fault', 'range_fault', 'gyro_cal')
 
@@ -64,6 +66,14 @@ class AppBridge(Node):
         self._core = AppCore(os.path.expanduser(db_path), time.time())
 
         group = ReentrantCallbackGroup()    # goals wait for the nurse, so they must not block
+        self._start_client = self.create_client(StartVisit, '/mission/start',
+                                                callback_group=group)
+        self._web_server = None
+        self._web_thread = None
+        # The page comes first: a node that cannot serve it (port busy) raises here and never
+        # advertises /nurse/approval or /nurse/alert, so the manager alerts at once instead of
+        # waiting for an approval nobody can see.
+        self._start_web()
         self._action_servers = [
             ActionServer(self, Approval, '/nurse/approval',
                          execute_callback=self._execute_approval,
@@ -74,22 +84,19 @@ class AppBridge(Node):
                          cancel_callback=lambda goal: CancelResponse.ACCEPT,
                          callback_group=group),
         ]
-        self._start_client = self.create_client(StartVisit, '/mission/start',
-                                                callback_group=group)
         self.create_subscription(String, '/mission/state', self._on_state, LATCHED,
                                  callback_group=group)
         self.create_subscription(DrawerStatus, '/drawer/status', self._on_drawers, LATCHED,
                                  callback_group=group)
         self.create_subscription(EspStatus, '/esp_status', self._on_esp, LATCHED,
                                  callback_group=group)
-        self._start_web()
 
     # ------------------------------------------------------------------
     # Web server
     # ------------------------------------------------------------------
 
     def _start_web(self):
-        """Run uvicorn in a background thread."""
+        """Run uvicorn in a background thread; raise RuntimeError if it does not come up."""
         if not any(importlib.util.find_spec(name) for name in ('websockets', 'wsproto')):
             self.get_logger().error(
                 'no WebSocket library found (websockets or wsproto): the nurse page will NOT '
@@ -103,16 +110,28 @@ class AppBridge(Node):
                          poll_s=float(self.get_parameter('poll_s').value))
         host = str(self.get_parameter('host').value)
         port = int(self.get_parameter('port').value)
-        self._web_server = uvicorn.Server(uvicorn.Config(app, host=host, port=port,
-                                                         log_level='warning'))
-        self._web_thread = threading.Thread(target=self._web_server.run, name='web', daemon=True)
-        self._web_thread.start()
+        server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level='warning'))
+        thread = threading.Thread(target=server.run, name='web', daemon=True)
+        self._web_server = server
+        self._web_thread = thread
+        thread.start()
+        deadline = time.monotonic() + WEB_START_TIMEOUT_S
+        while not server.started and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if not server.started or not thread.is_alive():
+            server.should_exit = True
+            message = (f'the nurse page could not start on http://{host}:{port}/ (is the port '
+                       'already in use? set another one with --ros-args -p port:=8081)')
+            self.get_logger().error(message)
+            raise RuntimeError(message)
         self.get_logger().info(f'nurse page on http://{host}:{port}/ (beds {beds})')
 
     def stop_web(self):
-        """Ask the web server to stop and wait a moment for it."""
-        self._web_server.should_exit = True
-        self._web_thread.join(timeout=2.0)
+        """Ask the web server to stop and wait a moment for it (safe if it never started)."""
+        if self._web_server is not None:
+            self._web_server.should_exit = True
+        if self._web_thread is not None:
+            self._web_thread.join(timeout=2.0)
 
     def start_visit(self, bed_id):
         """Call /mission/start from the web thread. Return (accepted, message)."""

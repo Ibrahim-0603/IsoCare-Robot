@@ -10,7 +10,7 @@ from pathlib import Path
 import time
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from isocare_app import app_core as ac
 from pydantic import BaseModel
@@ -70,7 +70,8 @@ def _guard(call, *args, **kwargs):
     """Run a core call and turn its errors into HTTP errors."""
     try:
         return call(*args, **kwargs)
-    except ac.DuplicateError as error:
+    except (ac.ConflictError, ac.DuplicateError) as error:
+        # Both are ValueError subclasses, so they must be caught before the plain ValueError.
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ac.NotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
@@ -90,7 +91,7 @@ def create_app(core, start_visit, beds, static_dir=None, clock=time.time, poll_s
     core         the AppCore holding the database and the waiting requests
     start_visit  function(bed_id) -> (accepted: bool, message: str); calls /mission/start
     beds         the bed ids the nurse may pick, for example ['A', 'B']
-    static_dir   folder with index.html, app.js and style.css (skipped if None or missing)
+    static_dir   folder with index.html, app.js and style.css (skipped if empty, None or missing)
     clock        function returning epoch seconds (tests pass a fixed one)
     poll_s       how often the WebSocket looks for a change
     keepalive_s  resend the unchanged snapshot this often, so the page can tell a dead link
@@ -161,7 +162,7 @@ def create_app(core, start_visit, beds, static_dir=None, clock=time.time, poll_s
         return _guard(core.update_patient, patient_id, clock(), **fields)
 
     @app.get('/api/visits')
-    def list_visits(patient_id: Optional[str] = None, limit: int = 100):
+    def list_visits(patient_id: Optional[str] = None, limit: int = Query(100, ge=1, le=1000)):
         """Return the visit log, newest first."""
         return core.list_visits(patient_id=patient_id, limit=limit)
 
@@ -203,7 +204,7 @@ def create_app(core, start_visit, beds, static_dir=None, clock=time.time, poll_s
         except (WebSocketDisconnect, RuntimeError):
             return
 
-    if static_dir is not None and Path(static_dir).is_dir():
+    if static_dir and Path(static_dir).is_dir():
         # Mounted last, so the /api and /ws routes above win.
         app.mount('/', StaticFiles(directory=str(static_dir), html=True), name='static')
 

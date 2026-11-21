@@ -8,6 +8,14 @@ from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
 
+def _is_true(arg):
+    """Return PythonExpression parts that are true when a launch argument is 'true' or '1'.
+
+    One test for every condition below, so use_stubs and use_app can never be read differently.
+    """
+    return ["('", arg, "'.lower() in ('true', '1'))"]
+
+
 def generate_launch_description():
     """Return the launch description: serial, odometry, planner, navigator, mission (+ stubs)."""
     serial_port = LaunchConfiguration('serial_port')
@@ -21,7 +29,8 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'use_stubs', default_value='false',
             description='Also start demo_stubs: throw-away navigator, patient_id, '
-                        'decision_engine and app_bridge so a whole visit can run'),
+                        'decision_engine and app_bridge so a whole visit can run '
+                        '(accepted values: true or 1)'),
         Node(
             package='isocare_serial',
             executable='serial_bridge',
@@ -32,8 +41,8 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'use_app', default_value='false',
             description='Also start app_bridge: the nurse web page, approvals, alerts and the '
-                        'visit log. With use_stubs:=true, demo_stubs then skips its approval '
-                        'and alert stubs automatically'),
+                        'visit log (accepted values: true or 1). With use_stubs:=true, '
+                        'demo_stubs then skips its approval and alert stubs automatically'),
         DeclareLaunchArgument(
             'marker_file',
             default_value=PathJoinSubstitution(
@@ -79,7 +88,7 @@ def generate_launch_description():
             name='demo_stubs',
             output='screen',
             condition=IfCondition(PythonExpression(
-                ["'", use_stubs, "'.lower() == 'true' and '", use_app, "'.lower() != 'true'"])),
+                _is_true(use_stubs) + [' and not '] + _is_true(use_app))),
         ),
         # With the nurse app running, the stubs must never answer approvals or alerts: the stub
         # approves by default, so a drawer could unlock without the nurse.
@@ -89,7 +98,7 @@ def generate_launch_description():
             name='demo_stubs',
             output='screen',
             condition=IfCondition(PythonExpression(
-                ["'", use_stubs, "'.lower() == 'true' and '", use_app, "'.lower() == 'true'"])),
+                _is_true(use_stubs) + [' and '] + _is_true(use_app))),
             parameters=[{'skip': ['approval', 'alert']}],
         ),
         Node(
@@ -102,7 +111,7 @@ def generate_launch_description():
             executable='app_bridge',
             name='app_bridge',
             output='screen',
-            condition=IfCondition(use_app),
+            condition=IfCondition(PythonExpression(_is_true(use_app))),
             # Bed ids must match the marker names in config/markers.yaml.
             parameters=[{'port': 8080, 'beds': ['A', 'B']}],
         ),

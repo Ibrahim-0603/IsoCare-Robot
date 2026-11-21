@@ -59,6 +59,70 @@ def test_add_patient_rejects_bad_input(core):
         with_patient(core)
 
 
+BAD_ADMITTED = [float('inf'), float('-inf'), float('nan'), 1e999, 0, -5, 4102444800.0, 10 ** 400,
+                'abc', True]
+BAD_AGES = [10 ** 30, -1, 151, 3.7, 'abc', '3.7', True, float('inf')]
+
+
+def short_id(value):
+    """Return a short test id for a bad value (10 ** 400 would print 400 digits)."""
+    return repr(value)[:20]
+
+
+@pytest.mark.parametrize('admitted_at', BAD_ADMITTED, ids=short_id)
+def test_add_patient_rejects_a_bad_admission_time_and_stores_nothing(core, admitted_at):
+    """An infinite, NaN, huge or non-numeric admission time never reaches the database."""
+    with pytest.raises(ValueError):
+        core.add_patient('P001', 'Sara', 1.0, admitted_at=admitted_at)
+    assert core.list_patients() == []
+
+
+@pytest.mark.parametrize('age', BAD_AGES, ids=short_id)
+def test_add_patient_rejects_a_bad_age_and_stores_nothing(core, age):
+    """Only a whole number from 0 to 150 is an age."""
+    with pytest.raises(ValueError):
+        core.add_patient('P001', 'Sara', 1.0, age=age)
+    assert core.list_patients() == []
+
+
+@pytest.mark.parametrize('admitted_at', BAD_ADMITTED, ids=short_id)
+def test_update_patient_rejects_a_bad_admission_time_and_changes_nothing(core, admitted_at):
+    """The same checks run before the UPDATE; the row stays as it was."""
+    before = with_patient(core, admitted_at=50)
+    with pytest.raises(ValueError):
+        core.update_patient('P001', 2.0, name='Changed', admitted_at=admitted_at)
+    assert core.get_patient('P001') == before
+
+
+@pytest.mark.parametrize('age', BAD_AGES, ids=short_id)
+def test_update_patient_rejects_a_bad_age_and_changes_nothing(core, age):
+    """A bad age in an update refuses the whole update."""
+    before = with_patient(core, age=30)
+    with pytest.raises(ValueError):
+        core.update_patient('P001', 2.0, name='Changed', age=age)
+    assert core.get_patient('P001') == before
+
+
+def test_age_and_admission_limits_are_inclusive_of_sane_values(core):
+    """0 and 150 are ages; a whole-number string or float is accepted; the page can still list."""
+    assert with_patient(core, 'P001', age=0)['age'] == 0
+    assert with_patient(core, 'P002', age=150)['age'] == 150
+    assert with_patient(core, 'P003', age='34')['age'] == 34
+    assert with_patient(core, 'P004', age=34.0)['age'] == 34
+    assert with_patient(core, 'P005', admitted_at=4102444799)['admitted_at'] == 4102444799.0
+    json.dumps(core.list_patients())
+
+
+def test_list_visits_clamps_the_limit(core):
+    """A huge, zero or negative limit is clamped to 1..1000 instead of failing."""
+    for start in (1.0, 2.0, 3.0):
+        core.set_mission_state('GO_TO_BED', start)
+        core.set_mission_state('IDLE', start + 0.5)
+    assert len(core.list_visits(limit=10 ** 30)) == 3
+    assert len(core.list_visits(limit=0)) == 1
+    assert len(core.list_visits(limit=-7)) == 1
+
+
 def test_update_patient_changes_only_given_fields(core):
     """An update touches the named fields and updated_at, nothing else."""
     with_patient(core, age=30, phone='111')
@@ -198,6 +262,20 @@ def test_approval_request_fills_the_visit_and_shows_the_patient(core):
     assert approval['id'] == pending.id
     assert approval['patient']['name'] == 'Sara Ali'
     assert approval['medicine'] == 'paracetamol'
+
+
+def test_approval_ids_differ_between_restarts():
+    """Ids restart on every node start, so they are seeded from the clock: never reused."""
+    first = ac.AppCore(':memory:', now=1000.0)
+    second = ac.AppCore(':memory:', now=1060.5)
+    ids = []
+    for core in (first, second):
+        core.set_mission_state('WAIT_APPROVAL', 1.0)
+        ids.append(core.request_approval('P001', 'A', 0, 'qr', 's', 2.0).id)
+    assert isinstance(ids[0], int) and isinstance(ids[1], int)
+    assert ids[0] != ids[1]
+    nxt = first.request_approval('P001', 'A', 0, 'qr', 's', 3.0)
+    assert nxt.id == ids[0] + 1
 
 
 def test_approval_for_an_unknown_patient_has_no_record(core):
@@ -386,6 +464,35 @@ def test_update_visit_errors(core):
     visit_id = core.open_visit('A', 1.0)
     with pytest.raises(ac.NotFoundError):
         core.update_visit(visit_id, 1.0, patient_id='P404')
+
+
+def test_attach_to_an_identified_visit_is_a_conflict_and_changes_nothing(core):
+    """The robot identified P001; the nurse cannot overwrite that with another patient."""
+    with_patient(core, 'P001')
+    with_patient(core, 'P002', name='Omar Nabil')
+    request(core, 'P001')
+    before = core.current_visit()
+    with pytest.raises(ac.ConflictError):
+        core.update_visit(before['id'], 99.0, complaint='cough', patient_id='P002')
+    assert core.current_visit() == before
+    assert issubclass(ac.ConflictError, ValueError)
+
+
+def test_attaching_the_same_patient_again_is_harmless(core):
+    """Sending the id that is already set is a no-op, notes still save."""
+    with_patient(core, 'P001')
+    request(core, 'P001')
+    visit_id = core.current_visit()['id']
+    after = core.update_visit(visit_id, 99.0, complaint='cough', patient_id=' P001 ')
+    assert after['patient_id'] == 'P001' and after['complaint'] == 'cough'
+
+
+def test_a_blank_patient_id_counts_as_none_and_can_be_attached(core):
+    """An empty-string patient id on the visit is not an identification."""
+    with_patient(core, 'P001')
+    visit_id = core.open_visit('A', 1.0)
+    core._run("UPDATE visits SET patient_id = '' WHERE id = ?", (visit_id,))
+    assert core.update_visit(visit_id, 2.0, patient_id='P001')['patient_id'] == 'P001'
 
 
 def test_list_visits_newest_first_with_patient_name_and_filter(core):

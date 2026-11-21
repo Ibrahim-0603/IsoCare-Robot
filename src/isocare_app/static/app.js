@@ -34,7 +34,7 @@ const VIEWS = {};            // name -> function returning {root, refresh?}
 let snap = null;             // the latest state from the server
 let beds = [];
 let currentView = null;
-let overlayKey = '';
+let overlayKey = '';         // what the overlay shows now; null forces a fresh render
 let audioCtx = null;
 let wakeLock = null;
 let attentionTimer = null;
@@ -43,6 +43,7 @@ let socket = null;           // the one live WebSocket, or null while reconnecti
 let reconnectTimer = null;   // the one pending reconnect, or null
 let watchdogTimer = null;    // the one staleness check, started once in init()
 let lastMessage = 0;         // Date.now() of the last WebSocket message
+let warnedBadMessage = false;   // log an unreadable message only once
 
 const STALE_MS = 12000;      // the server sends a snapshot at least every 5 s
 
@@ -170,8 +171,17 @@ function connect() {
   socket = mine;
   lastMessage = Date.now();
   mine.onmessage = (event) => {
+    let data;
+    try {
+      data = JSON.parse(event.data);
+    } catch (err) {
+      // Ignore it and do not count it as a sign of life, so the watchdog can still trip.
+      if (!warnedBadMessage) console.warn('Ignoring an unreadable message from the server', err);
+      warnedBadMessage = true;
+      return;
+    }
     lastMessage = Date.now();
-    snap = JSON.parse(event.data);
+    snap = data;
     onSnapshot();
   };
   mine.onclose = () => connectionLost(mine);
@@ -182,6 +192,12 @@ function connectionLost(closed) {
   if (socket !== closed) return;
   socket = null;
   snap = null;
+  // The request on screen may be gone or replaced by the time we reconnect: stop beeping, mark
+  // the card stale, and make the first snapshot after reconnecting draw the overlay from scratch
+  // (null never equals a real key, not even the empty one for "nothing waiting").
+  stopAttention();
+  overlayKey = null;
+  markOverlayStale();
   updateHeader();
   if (currentView && currentView.refresh) currentView.refresh();
   clearTimeout(reconnectTimer);
@@ -223,6 +239,24 @@ function updateHeader() {
 // The alert and approval overlay
 // ---------------------------------------------------------------------------
 
+/** Keep the overlay visible but unusable: its request may no longer be the current one. */
+function markOverlayStale() {
+  const overlay = document.getElementById('overlay');
+  const card = overlay.firstElementChild;
+  if (overlay.hidden || !card) return;
+  for (const control of card.querySelectorAll('button, input')) control.disabled = true;
+  if (!card.querySelector('.stale-note')) {
+    card.prepend(h('p', { class: 'box bad stale-note', role: 'status' },
+      'Connection lost. This request may be out of date; waiting to reconnect.'));
+  }
+}
+
+/** Disable or re-enable the buttons of a card while a request is in flight. */
+function setCardBusy(card, busy) {
+  if (!busy && card.querySelector('.stale-note')) return;   // never revive a stale card
+  for (const button of card.querySelectorAll('button')) button.disabled = busy;
+}
+
 function updateOverlay() {
   const alert = snap.alerts[0];
   const approval = snap.approvals[0];
@@ -230,7 +264,10 @@ function updateOverlay() {
     : (approval ? { type: 'approval', data: approval } : null);
   const waiting = snap.alerts.length + snap.approvals.length;
   document.title = waiting ? `(${waiting}) IsoCare` : 'IsoCare';
-  const key = item ? `${item.type}:${item.data.id}` : '';
+  // The id alone can repeat (a restarted robot computer), so the time is part of the key.
+  const key = !item ? ''
+    : (item.type === 'alert' ? `alert:${item.data.id}:${item.data.created_at}`
+      : `approval:${item.data.id}:${item.data.requested_at}`);
   if (key === overlayKey) return;
   overlayKey = key;
   const overlay = document.getElementById('overlay');
@@ -261,7 +298,7 @@ function alertCard(alert) {
       'Go to the bed and identify the patient. Afterwards open the Log and attach this ' +
       'visit to the patient.'),
     soundHint(),
-    h('button', { class: 'btn accept', type: 'button', onclick: () => acknowledge(alert.id) },
+    h('button', { class: 'btn accept', type: 'button', onclick: (event) => acknowledge(event.currentTarget, alert.id) },
       'Acknowledge'));
 }
 
@@ -300,24 +337,32 @@ function approvalCard(approval) {
   reason,
   h('div', { class: 'row' },
     h('button', { class: 'btn deny', type: 'button',
-      onclick: () => answer(approval.id, false, reason.value) }, 'Deny'),
+      onclick: (event) => answer(event.currentTarget, approval.id, false, reason.value) },
+    'Deny'),
     h('button', { class: 'btn accept', type: 'button',
-      onclick: () => answer(approval.id, true, '') }, 'Accept')));
+      onclick: (event) => answer(event.currentTarget, approval.id, true, '') }, 'Accept')));
 }
 
-async function answer(id, approved, reason) {
+/** Send the nurse's answer. The card's buttons stay off while it is in flight (no double tap). */
+async function answer(button, id, approved, reason) {
+  const card = button.closest('.overlay-card');
+  setCardBusy(card, true);
   try {
     await api('POST', `/api/approvals/${id}/answer`, { approved, reason });
   } catch (err) {
     toast(err.message, true);
+    setCardBusy(card, false);
   }
 }
 
-async function acknowledge(id) {
+async function acknowledge(button, id) {
+  const card = button.closest('.overlay-card');
+  setCardBusy(card, true);
   try {
     await api('POST', `/api/alerts/${id}/ack`);
   } catch (err) {
     toast(err.message, true);
+    setCardBusy(card, false);
   }
 }
 
