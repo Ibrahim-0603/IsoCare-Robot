@@ -5,8 +5,10 @@ to a bed, approve or deny dispensing, get alerts, register patients, keep the vi
 Design: `idea_ISOCARE.MD`. Build plan: `Docs/superpowers/plans/2026-11-20-isocare-nurse-app.md`.
 
 Status: written from the code. The ROS node, the launch file and the end-to-end run on the robot
-(ROS 2 and a phone) have not been run yet; the page's scripts were tried in a browser against a
-mock server, not yet against the dev server (see below).
+(ROS 2 and a phone) have not been run yet. The database core, the web API and the page were run
+without ROS: the tests pass, and the page was tried in a browser against the dev server (see
+below), including the approval, alert, log and patient screens. Sound and vibration on a real
+phone have not been tried.
 
 ## Install
 
