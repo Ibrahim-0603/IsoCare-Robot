@@ -1,9 +1,7 @@
 'use strict';
 
-// IsoCare nurse page, part 2: the Patients, Log and Drawers screens.
-// Uses h, api, toast, fmtTime, beds, snap and VIEWS from app.js.
-
-const OUTCOME_TAG = { completed: 'ok', alerted: 'warn', failed: 'bad', interrupted: 'bad' };
+// IsoCare nurse page, part 2: the Patients, History and Medicines screens.
+// Uses h, api, toast, fmtTime, readingsList, capital, beds, snap and VIEWS from app.js.
 
 /** Seconds since 1970 -> the text a datetime-local input wants; '' when there is no time. */
 function toLocalInput(sec) {
@@ -16,16 +14,17 @@ function toLocalInput(sec) {
 
 const fromLocalInput = (text) => (text ? new Date(text).getTime() / 1000 : null);
 
-// Unsaved nurse notes, by visit id, so a reload never loses typed text.
+// Unsaved nurse notes and the opened visits, by visit id, so a reload never loses either.
 const logDrafts = {};
+const openVisits = new Set();
 
 /** Shown when nothing has ever loaded, instead of an empty list that would look true. */
 function loadFailed(root) {
-  setChildren(root, h('p', { class: 'muted' }, 'Could not load the data. Check the connection.'));
+  setChildren(root, h('p', { class: 'box bad' }, 'Could not load the data. Check the connection.'));
 }
 
 function field(label, input) {
-  return h('div', {}, h('label', {}, label), input);
+  return h('label', { class: 'field' }, h('span', {}, label), input);
 }
 
 /** Run a save, show the result, and reload on success. */
@@ -43,26 +42,27 @@ async function saving(button, work, doneMessage, onDone) {
 }
 
 // ---------------------------------------------------------------------------
-// Patients
+// Patients: the list first; the form only when adding or editing
 // ---------------------------------------------------------------------------
 
-function patientForm(patient, onSaved) {
+function patientForm(patient, onDone) {
   const editing = patient !== null;
   const id = h('input', { type: 'text', value: editing ? patient.id : '', disabled: editing,
     autocomplete: 'off', placeholder: 'for example P001' });
   const name = h('input', { type: 'text', value: editing ? patient.name : '' });
-  const age = h('input', { type: 'number', min: '0', value: editing && patient.age !== null ? patient.age : '' });
+  const age = h('input', { type: 'number', min: '0', inputmode: 'numeric',
+    value: editing && patient.age !== null ? patient.age : '' });
   const phone = h('input', { type: 'tel', value: editing ? patient.phone : '' });
   const allergies = h('input', { type: 'text', value: editing ? patient.allergies : '',
     placeholder: 'for example penicillin, aspirin' });
   const bed = h('select', { value: editing ? patient.bed_id : '' },
-    h('option', { value: '' }, '(no bed)'),
+    h('option', { value: '' }, 'No bed'),
     beds.map((b) => h('option', { value: b }, `Bed ${b}`)));
   const admitted = h('input', { type: 'datetime-local',
     value: editing ? toLocalInput(patient.admitted_at) : '' });
   const initialAdmitted = admitted.value;   // send the time back only if the nurse changed it
-  const save = h('button', { class: 'btn accept', type: 'button' },
-    editing ? 'Save changes' : 'Register patient');
+  const save = h('button', { class: 'btn primary big', type: 'button' },
+    editing ? 'Save changes' : 'Add patient');
   save.addEventListener('click', () => saving(save, async () => {
     const body = {
       name: name.value, age: age.value === '' ? null : Number(age.value),
@@ -76,22 +76,45 @@ function patientForm(patient, onSaved) {
     } else {
       await api('POST', '/api/patients', { id: id.value, ...body });
     }
-  }, editing ? 'Patient saved' : 'Patient registered', onSaved));
+  }, editing ? 'Patient saved' : 'Patient added', onDone));
   return h('div', { class: 'card' },
-    h('h2', {}, editing ? `Edit ${patient.name}` : 'Register a patient'),
-    !editing && h('p', { class: 'muted' },
-      'The wristband QR code must contain exactly this id and nothing else.'),
-    field('Patient id', id), field('Name', name), field('Age', age), field('Phone', phone),
-    field('Allergies', allergies), field('Bed', bed),
+    h('h2', {}, editing ? `Edit ${patient.name}` : 'Add a patient'),
+    field('Name', name),
+    field('Allergies', allergies),
+    field('Bed', bed),
+    field('Patient ID (the same as on the wristband)', id),
+    field('Age', age),
+    field('Phone', phone),
     field('Admitted (leave empty for now)', admitted),
-    h('div', { class: 'row' }, save));
+    h('div', { class: 'row answers' },
+      h('button', { class: 'btn big', type: 'button', onclick: onDone }, 'Cancel'),
+      save));
+}
+
+function patientCard(p, onEdit) {
+  return h('article', { class: 'card' },
+    h('div', { class: 'item-head' },
+      p.bed_id ? h('span', { class: 'bed-tag' }, p.bed_id) : null,
+      h('div', { class: 'grow' },
+        h('p', { class: 'name' }, p.name),
+        h('p', { class: 'muted small' },
+          [p.age === null ? null : `${p.age} years`, `ID ${p.id}`, p.phone || null]
+            .filter(Boolean).join(' · '))),
+      h('button', { class: 'btn small', type: 'button', onclick: onEdit }, 'Edit')),
+    p.allergies
+      ? h('p', { class: 'box bad' }, `Allergic to: ${p.allergies}`)
+      : h('p', { class: 'muted small' }, 'No allergies recorded'),
+    h('p', { class: 'muted small' }, `Admitted: ${fmtTime(p.admitted_at)}`));
 }
 
 function patientsView() {
   const root = h('div', {});
-  let editingId = null;
+  let editingId = null;       // null: the list; '': a new patient; otherwise the patient to edit
   let seq = 0;
   let rendered = false;
+
+  const open = (id) => { editingId = id; load(); window.scrollTo(0, 0); };
+
   async function load() {
     const mine = ++seq;
     let patients;
@@ -105,49 +128,56 @@ function patientsView() {
     }
     if (mine !== seq) return;
     rendered = true;
-    const editing = patients.find((p) => p.id === editingId) || null;
+    if (editingId !== null) {
+      setChildren(root, patientForm(patients.find((p) => p.id === editingId) || null,
+        () => open(null)));
+      return;
+    }
     setChildren(
       root,
-      patientForm(editing, async () => { editingId = null; await load(); }),
-      editing && h('div', { class: 'row' },
-        h('button', { class: 'btn', type: 'button',
-          onclick: () => { editingId = null; load(); } }, 'Cancel editing')),
-      h('h2', {}, `Patients (${patients.length})`),
-      patients.map((p) => h('div', { class: 'card' },
-        h('div', { class: 'visit-head' },
-          h('strong', {}, `${p.name} (${p.id})`),
-          h('button', { class: 'btn small', type: 'button',
-            onclick: () => { editingId = p.id; load(); window.scrollTo(0, 0); } }, 'Edit')),
-        h('dl', { class: 'facts' },
-          h('dt', {}, 'Age'), h('dd', {}, p.age === null ? '—' : p.age),
-          h('dt', {}, 'Phone'), h('dd', {}, p.phone || '—'),
-          h('dt', {}, 'Allergies'), h('dd', {}, p.allergies || 'none recorded'),
-          h('dt', {}, 'Bed'), h('dd', {}, p.bed_id || '—'),
-          h('dt', {}, 'Admitted'), h('dd', {}, fmtTime(p.admitted_at))))));
+      h('div', { class: 'screen-head' },
+        h('h1', {}, 'Patients'),
+        h('button', { class: 'btn primary', type: 'button', onclick: () => open('') },
+          'Add patient')),
+      patients.length ? patients.map((p) => patientCard(p, () => open(p.id)))
+        : h('p', { class: 'muted' }, 'No patients yet. Press Add patient.'));
   }
   load();
   return { root };
 }
 
 // ---------------------------------------------------------------------------
-// Visit log
+// History: one short line per visit; tap it for the details and the notes
 // ---------------------------------------------------------------------------
+
+const IDENTIFIED_BY = {
+  qr: 'Wristband scanned',
+  previous: 'Not scanned: same patient as the last visit',
+  nurse: 'By a nurse',
+};
+
+function answerText(visit) {
+  if (visit.approval === 'approved') return 'You said give it';
+  if (visit.approval === 'denied') {
+    return `You said no${visit.approval_reason ? `: ${visit.approval_reason}` : ''}`;
+  }
+  if (visit.approval === 'cancelled') return 'Nobody answered';
+  return 'Not asked';
+}
 
 function visitCard(visit, patients) {
   const draft = logDrafts[visit.id];
-  const complaint = h('textarea', { 'aria-label': 'Complaint',
-    value: draft ? draft.complaint : visit.complaint });
-  const diagnosis = h('textarea', { 'aria-label': 'Doctor diagnosis',
-    value: draft ? draft.diagnosis : visit.diagnosis });
+  const complaint = h('textarea', { value: draft ? draft.complaint : visit.complaint });
+  const diagnosis = h('textarea', { value: draft ? draft.diagnosis : visit.diagnosis });
   const remember = () => {
     logDrafts[visit.id] = { complaint: complaint.value, diagnosis: diagnosis.value };
   };
   complaint.addEventListener('input', remember);
   diagnosis.addEventListener('input', remember);
-  const attach = visit.patient_id ? null : h('select', { 'aria-label': 'Attach to patient' },
-    h('option', { value: '' }, '(attach to a patient…)'),
+  const attach = visit.patient_id ? null : h('select', {},
+    h('option', { value: '' }, 'Choose the patient…'),
     patients.map((p) => h('option', { value: p.id }, `${p.name} (${p.id})`)));
-  const save = h('button', { class: 'btn', type: 'button' }, 'Save notes');
+  const save = h('button', { class: 'btn primary', type: 'button' }, 'Save notes');
   save.addEventListener('click', () => saving(save, async () => {
     const body = { complaint: complaint.value, diagnosis: diagnosis.value };
     if (attach && attach.value) body.patient_id = attach.value;
@@ -158,28 +188,38 @@ function visitCard(visit, patients) {
       delete logDrafts[visit.id];
     }
   }, 'Notes saved'));
+
   const who = visit.patient_id
-    ? `${visit.patient_name || 'unknown patient'} (${visit.patient_id})` : 'patient not identified';
-  return h('div', { class: 'card' },
-    h('div', { class: 'visit-head' },
-      h('strong', {}, `Bed ${visit.bed_id || '?'} · ${who}`),
-      h('span', { class: `tag ${visit.ended_at ? (OUTCOME_TAG[visit.end_state] || '') : 'warn'}` },
-        visit.ended_at ? visit.end_state : 'in progress')),
-    h('p', { class: 'muted' }, fmtTime(visit.started_at)),
-    h('h3', {}, 'Robot data (read only)'),
-    h('dl', { class: 'facts' },
-      h('dt', {}, 'Identified by'), h('dd', {}, visit.identity_source || '—'),
-      h('dt', {}, 'Readings'), h('dd', {}, visit.vitals_summary || '—'),
-      h('dt', {}, 'Medicine'), h('dd', {}, visit.medicine || '—'),
-      h('dt', {}, 'Approval'), h('dd', {}, visit.approval
-        ? `${visit.approval}${visit.approval_reason ? `: ${visit.approval_reason}` : ''}` : '—'),
-      h('dt', {}, 'Dispensed'), h('dd', {}, visit.dispensed ? 'yes' : 'no'),
-      h('dt', {}, 'Problem'), h('dd', {}, visit.reason || '—')),
-    h('h3', {}, 'Nurse notes'),
-    attach && field('Patient', attach),
-    field('Complaint', complaint),
-    field('Doctor diagnosis', diagnosis),
-    h('div', { class: 'row' }, save));
+    ? (visit.patient_name || `Unknown patient ${visit.patient_id}`) : 'Patient not identified';
+  const result = WORDS.visitResult(visit);
+  const summary = WORDS.readSummary(visit.vitals_summary);
+  const fact = (label, value) => value
+    ? [h('dt', {}, label), h('dd', {}, value)] : null;
+
+  return h('details', { class: 'card visit', open: openVisits.has(visit.id) || Boolean(draft),
+    ontoggle: (event) => {
+      if (event.target.open) openVisits.add(visit.id);
+      else openVisits.delete(visit.id);
+    } },
+  h('summary', {},
+    h('span', { class: 'bed-tag' }, visit.bed_id || '?'),
+    h('span', { class: 'grow' },
+      h('span', { class: 'name' }, who),
+      h('span', { class: 'muted small' }, fmtTime(visit.started_at))),
+    h('span', { class: `tag ${result.tone}` }, result.text)),
+  summary.warnings.map((warning) => h('p', { class: 'box warn' }, capital(warning))),
+  summary.readings.length ? readingsList(summary.readings) : null,
+  h('dl', { class: 'facts' },
+    fact('Medicine', visit.medicine),
+    fact('Your answer', answerText(visit)),
+    fact('Drawer opened', visit.dispensed ? 'Yes' : 'No'),
+    fact('Patient checked by', IDENTIFIED_BY[visit.identity_source]),
+    fact('Robot’s message', visit.reason)),
+  h('h3', {}, 'Nurse notes'),
+  attach && field('Patient', attach),
+  field('What the patient complains of', complaint),
+  field('Doctor’s diagnosis', diagnosis),
+  h('div', { class: 'row' }, save));
 }
 
 function logView() {
@@ -205,22 +245,25 @@ function logView() {
     if (mine !== seq) return true;
     rendered = true;
     const picker = h('select', { 'aria-label': 'Show visits of', value: filter,
-      onchange: (event) => { filter = event.target.value; load(); } },
+      onchange: (event) => { filter = event.target.value; event.target.blur(); load(); } },
     h('option', { value: '' }, 'All patients'),
-    patients.map((p) => h('option', { value: p.id }, `${p.name} (${p.id})`)));
+    patients.map((p) => h('option', { value: p.id }, p.name)));
     setChildren(
       root,
-      h('div', { class: 'card' }, field('Show visits of', picker)),
+      h('div', { class: 'screen-head' }, h('h1', {}, 'History'), picker),
       visits.length ? visits.map((v) => visitCard(v, patients))
         : h('p', { class: 'muted' }, 'No visits yet.'));
     return true;
   }
   const refresh = () => {
-    // Reload when the robot starts or ends a visit, but never while the nurse is typing
-    // and never while disconnected (so a reload still happens after reconnecting).
+    // Reload when the robot starts, moves on or ends a visit, but never while the nurse is
+    // typing and never while disconnected (so a reload still happens after reconnecting).
     if (!snap) return;
     const key = `${snap.mission_state}:${snap.visit ? snap.visit.id : ''}`;
-    if (key === lastKey || root.contains(document.activeElement)) return;
+    const active = document.activeElement;
+    if (key === lastKey || (root.contains(active) && active.matches('input, textarea, select'))) {
+      return;
+    }
     lastKey = key;
     // A failed load must be retried on the next message, not wait for the key to change.
     load().then((ok) => { if (!ok && lastKey === key) lastKey = ''; });
@@ -230,13 +273,28 @@ function logView() {
 }
 
 // ---------------------------------------------------------------------------
-// Drawer labels
+// Medicines: what is loaded in each drawer
 // ---------------------------------------------------------------------------
+
+function drawerState(index) {
+  if (!snap || !snap.drawers) return 'State unknown';
+  const lock = snap.drawers.unlocked[index] ? 'Unlocked' : 'Locked';
+  return `${lock}, ${snap.drawers.open[index] ? 'open' : 'closed'}`;
+}
 
 function drawersView() {
   const root = h('div', {});
+  let states = [];            // [index, element] to keep up to date without touching the inputs
   let seq = 0;
   let rendered = false;
+  const refresh = () => {
+    for (const [index, el] of states) el.textContent = drawerState(index);
+  };
+  const stateLine = (index) => {
+    const el = h('p', { class: 'muted small' }, drawerState(index));
+    states.push([index, el]);
+    return el;
+  };
   async function load() {
     const mine = ++seq;
     let labels;
@@ -250,25 +308,28 @@ function drawersView() {
     }
     if (mine !== seq) return;
     rendered = true;
+    states = [];
     setChildren(
       root,
-      h('div', { class: 'card' },
-        h('h2', {}, 'What is in each drawer?'),
-        h('p', { class: 'muted' },
-          'Type the medicine you loaded. The visit log uses these names.'),
-        labels.map((drawer) => {
-          const medicine = h('input', { type: 'text', value: drawer.medicine,
-            'aria-label': `Medicine in drawer ${drawer.drawer_id}` });
-          const save = h('button', { class: 'btn', type: 'button' }, 'Save');
-          save.addEventListener('click', () => saving(save, () => api(
-            'PUT', `/api/drawer-labels/${drawer.drawer_id}`, { medicine: medicine.value }),
-          `Drawer ${drawer.drawer_id} saved`));
-          return h('div', {}, h('label', {}, `Drawer ${drawer.drawer_id}`),
-            h('div', { class: 'row' }, medicine, save));
-        })));
+      h('div', { class: 'screen-head' }, h('h1', {}, 'Medicines')),
+      h('p', { class: 'muted' },
+        'Write the medicine you put in each drawer. The approval screen shows this name.'),
+      labels.map((drawer) => {
+        const medicine = h('input', { type: 'text', value: drawer.medicine,
+          placeholder: 'Medicine name', 'aria-label': `Medicine in drawer ${drawer.drawer_id}` });
+        const save = h('button', { class: 'btn primary', type: 'button' }, 'Save');
+        save.addEventListener('click', () => saving(save, () => api(
+          'PUT', `/api/drawer-labels/${drawer.drawer_id}`, { medicine: medicine.value }),
+        `Drawer ${drawer.drawer_id} saved`));
+        return h('div', { class: 'card' },
+          h('h2', {}, `Drawer ${drawer.drawer_id}`),
+          stateLine(drawer.drawer_id),
+          h('div', { class: 'row drawer-row' }, medicine, save));
+      }),
+      h('div', { class: 'card' }, h('h2', {}, 'Lid'), stateLine(labels.length)));
   }
   load();
-  return { root };
+  return { root, refresh };
 }
 
 VIEWS.patients = patientsView;

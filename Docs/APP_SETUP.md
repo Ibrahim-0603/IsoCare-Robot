@@ -80,7 +80,7 @@ Before anything else, check that exactly one node serves the approval action:
    VM network to **bridged**, otherwise the phone cannot reach it.
 2. Find the address: `hostname -I` (use the one that looks like 192.168.x.x).
 3. If the firewall is on: `sudo ufw allow 8080/tcp`.
-4. On the phone open `http://<address>:8080/` and tap **Enable alerts** once (browsers only allow
+4. On the phone open `http://<address>:8080/` and tap **Turn on sound** once (browsers only allow
    sound and vibration after a tap). Keep the page open and the screen on.
 
 Known browser limits: vibration works in Chrome on Android only (iPhone Safari has no vibrate
@@ -124,6 +124,7 @@ stops (`--db` keeps it in a file). The dev server needs `websockets` too.
 
 ```
 cd src/isocare_app && python3 -m pytest test/test_app_core.py test/test_web.py -q
+node --test test/words.test.js      # the page's plain wording (needs Node.js)
 ```
 
 From the workspace root (adds the flake8 and pep257 checks):
@@ -137,7 +138,7 @@ colcon test --packages-select isocare_app
 
 - The readings are stored as the text the decision engine sends ("HR 72, SpO2 98, 38.6 C"), not
   as numbers, and only for visits that reached an approval request. A hold or an unreliable
-  reading shows up in the visit's `Problem` line.
+  reading shows up in the "Robot’s message" line of the visit under History.
 - There is no login. Anyone on the network who knows the address can open the page.
 - If the wristband scan fails the visit ends: the robot alerts the nurse, waits for her to
-  acknowledge, and goes home. She identifies the patient and attaches the visit in the Log.
+  acknowledge, and goes home. She identifies the patient and attaches the visit under History.

@@ -1,34 +1,8 @@
 'use strict';
 
 // IsoCare nurse page, part 1: helpers, live updates, the alert overlay, the router and the
-// dashboard. The other screens live in views.js and register themselves in VIEWS.
-
-const STATE_TEXT = {
-  IDLE: 'Idle at the dock',
-  GO_TO_BED: 'Driving to the bed',
-  IDENTIFY: 'Scanning the wristband',
-  MEASURE: 'Starting the sensors',
-  DECIDE: 'Measuring the vitals',
-  WAIT_APPROVAL: 'Waiting for your approval',
-  DISPENSE: 'Dispensing',
-  RETURN: 'Driving back to the dock',
-  ALERT: 'Alert: waiting for a nurse',
-  GOING_HOME: 'Going home',
-  FAILED: 'Failed: needs a look',
-};
-
-const ESP_WARNINGS = {
-  estop: 'E-stop pressed',
-  watchdog: 'motor watchdog tripped',
-  obstacle_stop: 'obstacle: robot stopped',
-  obstacle_slow: 'obstacle: robot slowed',
-  imu_fault: 'gyro fault',
-  vitals_fault: 'vitals sensor fault',
-  range_fault: 'range sensor fault',
-  gyro_cal: 'calibrating the gyro',
-};
-
-const DRAWER_NAMES = ['drawer 0', 'drawer 1', 'drawer 2', 'lid'];
+// home screen. Plain wording lives in words.js; the other screens live in views.js and register
+// themselves in VIEWS.
 
 const VIEWS = {};            // name -> function returning {root, refresh?}
 let snap = null;             // the latest state from the server
@@ -104,7 +78,26 @@ function toast(message, isError = false) {
   toastTimer = setTimeout(() => { box.hidden = true; }, 4500);
 }
 
-const fmtTime = (sec) => (sec ? new Date(sec * 1000).toLocaleString() : '—');
+/** "Today 14:05" or "12 Dec, 14:05". */
+function fmtTime(sec) {
+  if (!sec) return '—';
+  const date = new Date(sec * 1000);
+  const time = date.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  if (date.toDateString() === new Date().toDateString()) return `Today ${time}`;
+  return `${date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}, ${time}`;
+}
+
+/** The readings as large, labelled values; anything unusual is marked. */
+function readingsList(readings) {
+  if (!readings.length) return h('p', { class: 'muted' }, 'No readings');
+  return h('dl', { class: 'readings' }, readings.map((r) => h('div',
+    { class: r.flag ? 'reading flagged' : 'reading' },
+    h('dt', {}, r.label || 'Reading'),
+    h('dd', {}, r.value,
+      (r.flag === 'high' || r.flag === 'low') && h('span', { class: 'tag warn' }, r.flag)))));
+}
+
+const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 
 // ---------------------------------------------------------------------------
 // Sound, vibration and keeping the screen awake
@@ -152,7 +145,7 @@ async function enableAlerts() {
     buzz();
     if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen');
   } catch (err) { /* sound still works; the wake lock needs https or localhost */ }
-  button.textContent = 'Alerts on';
+  button.textContent = 'Sound on';
   button.disabled = true;
   if (audioCtx && audioCtx.state === 'running') {
     for (const hint of document.querySelectorAll('.sound-hint')) hint.remove();
@@ -225,13 +218,14 @@ function onSnapshot() {
 function updateHeader() {
   const pill = document.getElementById('robot-pill');
   if (!snap) {
-    pill.textContent = 'not connected to the robot computer';
+    pill.textContent = 'Not connected';
     pill.className = 'pill bad';
     return;
   }
   const esp = snap.esp || {};
   const stopped = esp.estop || snap.mission_state === 'FAILED';
-  pill.textContent = esp.estop ? 'E-STOP PRESSED' : (STATE_TEXT[snap.mission_state] || snap.mission_state);
+  pill.textContent = esp.estop
+    ? 'EMERGENCY STOP' : (WORDS.STATE_TEXT[snap.mission_state] || snap.mission_state);
   pill.className = `pill ${stopped ? 'bad' : (snap.mission_state === 'IDLE' ? 'ok' : 'warn')}`;
 }
 
@@ -286,20 +280,21 @@ function soundHint() {
   if (audioCtx && audioCtx.state === 'running') return null;
   return h('div', { class: 'box warn sound-hint' },
     h('p', {}, 'Sound is off, so you will not hear new alerts.'),
-    h('button', { class: 'btn', type: 'button', onclick: enableAlerts }, 'Enable sound'));
+    h('button', { class: 'btn', type: 'button', onclick: enableAlerts }, 'Turn on sound'));
 }
 
 function alertCard(alert) {
-  const notIdentified = alert.reason.startsWith('patient not identified');
+  const advice = WORDS.alertAdvice(alert.reason);
   return h('div', { class: 'card overlay-card', role: 'alertdialog', 'aria-label': 'Alert' },
-    h('h2', {}, `Alert: bed ${alert.bed_id || '(none)'}`),
-    h('p', { class: 'box bad' }, alert.reason),
-    notIdentified && h('p', {},
-      'Go to the bed and identify the patient. Afterwards open the Log and attach this ' +
-      'visit to the patient.'),
+    h('p', { class: 'where' }, alert.bed_id ? `Bed ${alert.bed_id}` : 'Robot'),
+    h('h2', {}, advice.title),
+    h('p', { class: 'box bad' }, advice.todo),
+    h('p', { class: 'muted' }, `Robot's message: ${alert.reason}`),
     soundHint(),
-    h('button', { class: 'btn accept', type: 'button', onclick: (event) => acknowledge(event.currentTarget, alert.id) },
-      'Acknowledge'));
+    h('button', { class: 'btn primary big', type: 'button',
+      onclick: (event) => acknowledge(event.currentTarget, alert.id) },
+    'I am handling it'),
+    h('p', { class: 'muted small' }, 'The robot then tries to go back to its dock.'));
 }
 
 function identityBanner(approval) {
@@ -308,39 +303,46 @@ function identityBanner(approval) {
   }
   if (approval.identity_source === 'previous') {
     return h('p', { class: 'box warn' },
-      'Same patient as the last visit to this bed. Please confirm.');
+      'Wristband NOT scanned. Same patient as the last visit to this bed. Check before you give.');
   }
   return h('p', { class: 'box bad' },
-    'The robot did NOT identify this patient. Confirm who is in the bed before you accept.');
+    'The robot did NOT identify this patient. Check who is in the bed before you give medicine.');
 }
 
 function approvalCard(approval) {
   const patient = approval.patient;
+  const summary = WORDS.readSummary(approval.summary);
+  const unnamed = approval.medicine === `drawer ${approval.drawer_id}`;
   const reason = h('input', { type: 'text', placeholder: 'Reason (optional)',
-    'aria-label': 'Reason for denying' });
+    'aria-label': 'Reason for not giving the medicine' });
   return h('div', { class: 'card overlay-card approval', role: 'alertdialog',
-    'aria-label': 'Approve dispensing' },
-  h('h2', {}, `Bed ${approval.bed_id}: approve dispensing?`),
+    'aria-label': 'Approve medicine' },
+  h('p', { class: 'where' }, `Bed ${approval.bed_id} is waiting for you`),
+  h('h2', {}, `Give medicine to ${patient ? patient.name : approval.patient_id}?`),
+  patient && h('p', { class: 'muted' },
+    `${patient.age === null ? 'Age not recorded' : `Age ${patient.age}`} · ID ${patient.id}`),
   identityBanner(approval),
-  patient
-    ? h('dl', { class: 'facts' },
-      h('dt', {}, 'Patient'), h('dd', {}, `${patient.name} (${patient.id})`),
-      h('dt', {}, 'Age'), h('dd', {}, patient.age === null ? '—' : patient.age),
-      h('dt', {}, 'Allergies'), h('dd', {}, patient.allergies || 'none recorded'))
-    : h('p', { class: 'box warn' },
-      `Patient id “${approval.patient_id}” is not in the database. Register the patient ` +
-      'on the Patients screen.'),
-  h('dl', { class: 'facts' },
-    h('dt', {}, 'Medicine'), h('dd', {}, `${approval.medicine} (drawer ${approval.drawer_id})`),
-    h('dt', {}, 'Readings'), h('dd', {}, approval.summary || '—')),
+  !patient && h('p', { class: 'box warn' },
+    `Patient “${approval.patient_id}” is not registered. Add them under Patients.`),
+  h('div', { class: 'medicine' },
+    h('strong', {}, unnamed ? 'Unnamed medicine' : approval.medicine),
+    h('span', { class: 'muted' }, `Drawer ${approval.drawer_id}`)),
+  unnamed && h('p', { class: 'box bad' },
+    'This drawer has no medicine name. Check what is inside first.'),
+  patient && (patient.allergies
+    ? h('p', { class: 'box bad' }, `Allergic to: ${patient.allergies}`)
+    : h('p', { class: 'box plain' }, 'No allergies recorded')),
+  summary.warnings.map((warning) => h('p', { class: 'box warn' }, capital(warning))),
+  readingsList(summary.readings),
+  summary.why && h('p', { class: 'muted small' }, summary.why),
   soundHint(),
   reason,
-  h('div', { class: 'row' },
-    h('button', { class: 'btn deny', type: 'button',
+  h('div', { class: 'row answers' },
+    h('button', { class: 'btn deny big', type: 'button',
       onclick: (event) => answer(event.currentTarget, approval.id, false, reason.value) },
-    'Deny'),
-    h('button', { class: 'btn accept', type: 'button',
-      onclick: (event) => answer(event.currentTarget, approval.id, true, '') }, 'Accept')));
+    'Don’t give'),
+    h('button', { class: 'btn accept big', type: 'button',
+      onclick: (event) => answer(event.currentTarget, approval.id, true, '') }, 'Give medicine')));
 }
 
 /** Send the nurse's answer. The card's buttons stay off while it is in flight (no double tap). */
@@ -367,65 +369,148 @@ async function acknowledge(button, id) {
 }
 
 // ---------------------------------------------------------------------------
-// Dashboard
+// Home: what the robot is doing, then one card per bed
 // ---------------------------------------------------------------------------
 
 function renderStatus(box) {
   if (!snap) {
-    setChildren(box, h('p', { class: 'muted' }, 'Waiting for the robot computer…'));
+    setChildren(box,
+      h('p', { class: 'state' }, 'Not connected to the robot'),
+      h('p', { class: 'muted' }, 'Trying to connect. Check the Wi-Fi if this stays.'));
     return;
   }
   const esp = snap.esp || {};
-  const warnings = Object.keys(ESP_WARNINGS).filter((flag) => esp[flag]);
   const visit = snap.visit;
+  const step = WORDS.stepIndex(snap.mission_state);
   setChildren(
     box,
-    h('h2', {}, 'Robot'),
-    h('dl', { class: 'facts' },
-      h('dt', {}, 'State'), h('dd', {}, STATE_TEXT[snap.mission_state] || snap.mission_state),
-      h('dt', {}, 'Battery'),
-      h('dd', {}, esp.battery_mv ? `${(esp.battery_mv / 1000).toFixed(1)} V` : 'not measured'),
-      h('dt', {}, 'Visit'),
-      h('dd', {}, visit
-        ? `bed ${visit.bed_id || '?'}${visit.patient_id ? `, patient ${visit.patient_id}` : ''}` +
-          `, started ${fmtTime(visit.started_at)}`
-        : 'none in progress')),
-    warnings.map((flag) => h('p', { class: 'box bad' }, ESP_WARNINGS[flag])),
-    snap.drawers && h('dl', { class: 'facts' },
-      DRAWER_NAMES.map((name, i) => [
-        h('dt', {}, name),
-        h('dd', {}, `${snap.drawers.unlocked[i] ? 'unlocked' : 'locked'}, ` +
-          `${snap.drawers.open[i] ? 'open' : 'closed'}`),
-      ])));
+    h('p', { class: 'state' }, WORDS.STATE_TEXT[snap.mission_state] || snap.mission_state,
+      visit && visit.bed_id ? ` · Bed ${visit.bed_id}` : null),
+    step >= 0 && h('ol', { class: 'steps' }, WORDS.STEPS.map((name, i) => h('li', {
+      class: i < step ? 'done' : (i === step ? 'now' : null),
+      'aria-current': i === step ? 'step' : null,
+    }, name))),
+    Object.keys(WORDS.ROBOT_WARNINGS).filter((flag) => esp[flag])
+      .map((flag) => h('p', { class: 'box bad' }, WORDS.ROBOT_WARNINGS[flag])),
+    snap.drawers && snap.drawers.open.some(Boolean) &&
+      h('p', { class: 'box warn' }, 'A drawer is open'),
+    h('p', { class: 'muted small' },
+      esp.battery_mv ? `Battery ${(esp.battery_mv / 1000).toFixed(1)} V` : 'Battery not measured'));
 }
 
-function dashboardView() {
-  const bedSelect = h('select', { 'aria-label': 'Bed' },
-    beds.map((bed) => h('option', { value: bed }, `Bed ${bed}`)));
-  const send = h('button', { class: 'btn accept', type: 'button' }, 'Send robot');
-  send.addEventListener('click', async () => {
-    send.disabled = true;
-    try {
-      const result = await api('POST', '/api/visits', { bed_id: bedSelect.value });
-      toast(`Robot sent to bed ${bedSelect.value}: ${result.message}`);
-    } catch (err) {
-      toast(err.message, true);
-    } finally {
-      send.disabled = false;
+/** Who is registered to a bed. `patients` is undefined while loading and null if it failed. */
+function bedPatients(patients, bed) {
+  if (patients === undefined) return h('p', { class: 'muted' }, 'Loading patient…');
+  if (patients === null) return h('p', { class: 'box warn' }, 'Could not load the patient names.');
+  const here = patients.filter((p) => p.bed_id === bed);
+  if (!here.length) return h('p', { class: 'muted' }, 'No patient in this bed');
+  return [
+    here.length > 1 && h('p', { class: 'box warn' },
+      'More than one patient is set to this bed. Check under Patients.'),
+    here.map((p) => h('div', { class: 'occupant' },
+      h('p', { class: 'name' }, p.name, p.age === null ? null : h('span', { class: 'muted' },
+        ` · ${p.age} years`)),
+      p.allergies
+        ? h('p', { class: 'box bad' }, `Allergic to: ${p.allergies}`)
+        : h('p', { class: 'muted small' }, 'No allergies recorded'))),
+  ];
+}
+
+function homeView() {
+  const status = h('section', { class: 'card status' });
+  const list = h('div', { class: 'beds' });
+  const buttons = new Map();      // bed -> its send button
+  const sending = new Set();      // beds with a send request in flight
+  let patients;                   // undefined: loading, null: could not load
+  let visits = [];
+  let lastKey = '';
+  let seq = 0;
+
+  function syncButtons() {
+    const busy = Boolean(snap && !WORDS.canSend(snap.mission_state));
+    const visiting = snap && snap.visit ? snap.visit.bed_id : '';
+    for (const [bed, button] of buttons) {
+      button.disabled = busy || sending.has(bed);
+      if (!busy) button.textContent = `Send robot to Bed ${bed}`;
+      else button.textContent = bed === visiting ? 'Robot is on this visit' : 'Robot is busy';
     }
-  });
-  const status = h('div', { class: 'card' });
-  const root = h('div', {},
-    h('div', { class: 'card' },
-      h('h2', {}, 'Send the robot to a bed'),
-      h('div', { class: 'row' }, bedSelect, send)),
-    status);
-  const refresh = () => renderStatus(status);
+  }
+
+  async function send(bed) {
+    sending.add(bed);
+    syncButtons();
+    try {
+      await api('POST', '/api/visits', { bed_id: bed });
+      toast(`The robot is going to Bed ${bed}`);
+    } catch (err) {
+      toast(err.message.startsWith('busy')
+        ? 'The robot is busy. Wait until it is back.' : err.message, true);
+    } finally {
+      sending.delete(bed);
+      syncButtons();
+    }
+  }
+
+  function bedCard(bed) {
+    const button = h('button', { class: 'btn primary big', type: 'button',
+      onclick: () => send(bed) });
+    buttons.set(bed, button);
+    const last = visits.find((v) => v.bed_id === bed && v.ended_at);
+    const result = last && WORDS.visitResult(last);
+    return h('article', { class: 'card bed' },
+      h('h2', { class: 'bed-title' },
+        h('span', { class: 'bed-tag' }, bed), h('span', { class: 'sr-only' }, `Bed ${bed}`)),
+      h('div', { class: 'bed-info' },
+        bedPatients(patients, bed),
+        last && h('p', { class: 'small last' },
+          `Last visit: ${fmtTime(last.started_at)} `,
+          h('span', { class: `tag ${result.tone}` }, result.text))),
+      button);
+  }
+
+  function renderBeds() {
+    buttons.clear();
+    setChildren(list, beds.length ? beds.map(bedCard)
+      : h('p', { class: 'box bad' }, 'Could not load the beds. Reload the page.'));
+    syncButtons();
+  }
+
+  async function load() {
+    const mine = ++seq;
+    try {
+      const [people, log] = await Promise.all([
+        api('GET', '/api/patients'), api('GET', '/api/visits?limit=50')]);
+      if (mine !== seq) return true;
+      patients = people;
+      visits = log;
+    } catch (err) {
+      if (mine !== seq) return true;
+      if (!patients) patients = null;   // keep names already shown
+      renderBeds();
+      return false;
+    }
+    renderBeds();
+    return true;
+  }
+
+  const refresh = () => {
+    renderStatus(status);
+    syncButtons();
+    if (!snap) return;
+    // Reload names and last visits when the robot starts, moves on or ends a visit.
+    const key = `${snap.mission_state}:${snap.visit ? snap.visit.id : ''}`;
+    if (key === lastKey) return;
+    lastKey = key;
+    load().then((ok) => { if (!ok && lastKey === key) lastKey = ''; });
+  };
+
+  renderBeds();
   refresh();
-  return { root, refresh };
+  if (!snap) load();
+  return { root: h('div', {}, status, list), refresh };
 }
 
-VIEWS.dashboard = dashboardView;
+VIEWS.dashboard = homeView;
 
 // ---------------------------------------------------------------------------
 // Router and start-up

@@ -9,18 +9,19 @@
 <body>
   <header class="bar">
     <div class="brand">IsoCare</div>
-    <div id="robot-pill" class="pill" role="status">connecting…</div>
-    <button id="enable-alerts" class="btn small" type="button">Enable alerts</button>
+    <div id="robot-pill" class="pill" role="status">Connecting…</div>
+    <button id="enable-alerts" class="btn small" type="button">Turn on sound</button>
   </header>
   <nav class="tabs" aria-label="Screens">
-    <a href="#dashboard" data-view="dashboard">Dashboard</a>
+    <a href="#dashboard" data-view="dashboard">Home</a>
     <a href="#patients" data-view="patients">Patients</a>
-    <a href="#log" data-view="log">Log</a>
-    <a href="#drawers" data-view="drawers">Drawers</a>
+    <a href="#log" data-view="log">History</a>
+    <a href="#drawers" data-view="drawers">Medicines</a>
   </nav>
   <main id="view"></main>
   <div id="overlay" class="overlay" hidden></div>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="words.js"></script>
   <script src="app.js"></script>
   <script src="views.js"></script>
 </body>
