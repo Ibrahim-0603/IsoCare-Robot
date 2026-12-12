@@ -142,9 +142,30 @@ def test_qr_mode_uses_the_identify_action():
     v.result(mc.NAV)
     assert v.core.state == mc.IDENTIFY
     assert v.goals(mc.IDENTIFY_ACTION)[0].fields == {'bed_id': 'A'}
-    v.result(mc.IDENTIFY_ACTION, patient_id='P9')
+    v.result(mc.IDENTIFY_ACTION, patient_id='P1')
     assert v.core.state == mc.MEASURE
-    assert v.core.patient_id == 'P9' and v.core.identity_source == 'qr'
+    assert v.core.patient_id == 'P1' and v.core.identity_source == 'qr'
+
+
+def test_qr_mode_wristband_of_another_bed_alerts():
+    """A wristband that is not the patient assigned to this bed never starts a measurement."""
+    v = Visit(identify_mode='qr')
+    v.send(mc.Start('A'))
+    v.result(mc.NAV)
+    v.result(mc.IDENTIFY_ACTION, patient_id='P2')           # P2 belongs to bed B
+    assert v.core.state == mc.ALERT
+    assert 'P2' in v.core.alert_reason and 'bed A' in v.core.alert_reason
+    assert 'expected P1' in v.core.alert_reason
+    assert not [c for c in v.commands if isinstance(c, mc.MeasureCmd) and c.start]
+
+
+def test_qr_mode_bed_without_an_assigned_patient_accepts_the_scanned_id():
+    """Where no patient is assigned to the bed there is nothing to compare, the scan decides."""
+    v = Visit(identify_mode='qr')
+    v.send(mc.Start('Z'))
+    v.result(mc.NAV)
+    v.result(mc.IDENTIFY_ACTION, patient_id='P9')
+    assert v.core.state == mc.MEASURE and v.core.patient_id == 'P9'
 
 
 @pytest.mark.parametrize('kwargs', [
@@ -227,6 +248,22 @@ def test_hold_outcome_alerts_with_the_reason_and_stops_the_sensors():
     assert locked_all(v.last)
     assert v.goals(mc.ALERT_ACTION)[-1].fields['reason'] == v.core.alert_reason
     assert not v.goals(mc.APPROVAL)
+
+
+def test_none_outcome_completes_the_visit_without_an_alert():
+    """A healthy patient who needs nothing: sensors off, no approval, straight back to the dock."""
+    v = Visit()
+    v.to_decide()
+    v.result(mc.EVALUATE, outcome=mc.OUTCOME_NONE, summary='HR 72, SpO2 98, temperature 36.6 C')
+    assert v.core.state == mc.RETURN
+    assert any(isinstance(c, mc.MeasureCmd) and not c.start for c in v.last)
+    assert v.goals(mc.NAV)[-1].fields == {'target_id': 'dock'}
+    assert not v.goals(mc.APPROVAL) and not v.goals(mc.ALERT_ACTION)
+    assert not [c for c in v.commands if isinstance(c, mc.DrawerCmd) and c.unlock]
+    assert any('no drug needed' in c.text and 'HR 72' in c.text
+               for c in v.commands if isinstance(c, mc.Log))
+    v.result(mc.NAV)
+    assert v.core.state == mc.IDLE and v.core.outcome == mc.COMPLETED
 
 
 def test_unreliable_once_measures_again_then_proceeds():

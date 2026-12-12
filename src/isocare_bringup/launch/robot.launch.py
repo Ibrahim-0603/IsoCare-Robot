@@ -2,7 +2,7 @@
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
-from launch.conditions import IfCondition
+from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
@@ -22,7 +22,11 @@ def generate_launch_description():
     use_stubs = LaunchConfiguration('use_stubs')
     marker_file = LaunchConfiguration('marker_file')
     use_app = LaunchConfiguration('use_app')
+    identify_mode = LaunchConfiguration('identify_mode')
     return LaunchDescription([
+        DeclareLaunchArgument(
+            'identify_mode', default_value='nurse',
+            description='Patient identity source: qr, nurse, or skip'),
         DeclareLaunchArgument(
             'serial_port', default_value='/tmp/esp_pi',
             description='Serial port of the ESP32 (the fake ESP32 uses /tmp/esp_pi via socat)'),
@@ -77,10 +81,17 @@ def generate_launch_description():
             name='mission_manager',
             output='screen',
             parameters=[{
-                'identify_mode': 'nurse',               # 'qr', 'nurse' or 'skip'
+                'identify_mode': identify_mode,
                 'bed_patients': ['A=P001', 'B=P002'],   # bed id = assigned patient id
                 'drawer_hold_s': 20,
             }],
+        ),
+        Node(
+            package='isocare_patient_id',
+            executable='patient_id',
+            name='patient_id',
+            output='screen',
+            condition=UnlessCondition(use_stubs),
         ),
         Node(
             package='isocare_mission',
@@ -102,10 +113,12 @@ def generate_launch_description():
             parameters=[{'skip': ['approval', 'alert']}],
         ),
         Node(
-            package='isocare_decision', 
-            executable='decision_engine', 
+            package='isocare_decision',
+            executable='decision_engine',
             name='decision_engine',
-            output='screen'),
+            output='screen',
+            condition=UnlessCondition(use_stubs),
+        ),
         Node(
             package='isocare_app',
             executable='app_bridge',

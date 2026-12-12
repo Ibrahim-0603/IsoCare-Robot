@@ -7,6 +7,7 @@ in, so tests can run a whole visit in simulated time.
 
 Happy path:
     GO_TO_BED -> IDENTIFY -> MEASURE -> DECIDE -> WAIT_APPROVAL -> DISPENSE -> RETURN -> IDLE
+    (a healthy patient who needs nothing goes DECIDE -> RETURN directly)
 Any failure goes to ALERT (drawers locked, sensors off, navigation cancelled, nurse told,
 wait for the nurse), then GOING_HOME, then IDLE. If even going home fails: FAILED.
 """
@@ -37,6 +38,7 @@ ALERT_ACTION = 'alert'
 OUTCOME_DISPENSE = 0
 OUTCOME_HOLD = 1
 OUTCOME_UNRELIABLE = 2
+OUTCOME_NONE = 3
 
 # How a visit ended
 COMPLETED = 'completed'
@@ -322,6 +324,10 @@ class MissionCore:
             patient = event.data.get('patient_id', '')
             if not event.ok or not patient:
                 return self._alert(f'patient not identified: {event.reason}', now)
+            expected = self.config.bed_patients.get(self.bed_id)
+            if expected and patient != expected:        # right wristband, wrong bed
+                return self._alert(f'wristband {patient} does not match bed {self.bed_id} '
+                                   f'(expected {expected})', now)
             self.patient_id = patient
             self.identity_source = 'qr'
             return self._begin_measure(now)
@@ -374,6 +380,14 @@ class MissionCore:
                            'drawer_id': self.drawer_id,
                            'identity_source': self.identity_source, 'summary': self.summary},
                 self.config.approval_timeout_s, now))
+            return commands
+        if outcome == OUTCOME_NONE:                 # healthy patient: nothing to give, go home
+            self.summary = str(event.data.get('summary', ''))
+            commands = self._stop_measuring()
+            commands.append(Log(f'no drug needed at bed {self.bed_id}: {self.summary}'))
+            self.state = RETURN
+            commands.append(self._goal(NAV, {'target_id': self.config.dock_id},
+                                       self.config.nav_timeout_s, now))
             return commands
         if outcome == OUTCOME_UNRELIABLE and self._attempts < self.config.max_measure_attempts:
             return [Log('readings unreliable, measuring again')] + self._restart_measuring(now)
