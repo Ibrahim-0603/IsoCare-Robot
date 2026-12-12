@@ -82,7 +82,7 @@ any failure -> ALERT (lock drawers, sensors off, cancel nav, tell nurse) -> GOIN
 
 **Config that must agree.** Marker positions live only in `isocare_bringup/config/markers.yaml` (placeholder numbers). Patient ids must match between `bed_patients` in the launch file and `isocare_decision/config/patients.yaml`. `wheelbase_mm` is a parameter of both `serial_bridge` and `odometry`.
 
-**Not built yet:** `app_bridge` (`App/` is empty), `marker_detector` (contract in `Docs/marker_detector.md`; until it exists there is no pose reset from markers), YOLO (`AI/` is empty), and the firmware, which is only a serial hello-world. `tools/fake_esp32.py` is the working reference for ESP32 behaviour.
+**Not on `main` yet:** `app_bridge` (`App/` is empty), `marker_detector` (contract in `Docs/marker_detector.md`; the navigator does not reset the pose from markers yet), YOLO, and the firmware, which is only a serial hello-world. Check the other branches on `origin` before writing any of these: `marker-detector` and `yolo-detector` hold work in progress. `tools/fake_esp32.py` is the working reference for ESP32 behaviour.
 
 ## Docs that disagree
 
