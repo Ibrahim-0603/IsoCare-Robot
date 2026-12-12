@@ -1,0 +1,8 @@
+string bed_id
+---
+bool success
+bool present
+float32 confidence
+string reason
+---
+string status

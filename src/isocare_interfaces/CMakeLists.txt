@@ -20,6 +20,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/SetPose.srv"
   "action/GoTo.action"
   "action/Identify.action"
+  "action/CheckPresence.action"
   "action/Evaluate.action"
   "action/Approval.action"
   "action/Alert.action"
