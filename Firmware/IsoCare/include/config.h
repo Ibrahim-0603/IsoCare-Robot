@@ -1,0 +1,89 @@
+// config.h - every tunable number in one place. Units are in the names.
+//
+// Values from protocol.md (v0.1) are marked [protocol]. Values we can only learn
+// from the real hardware are marked TODO(calibrate): they are STARTING GUESSES,
+// not measurements. Search for "TODO(calibrate)" to list what is still unmeasured.
+//
+// Deliberately NOT here yet: PID gains. They depend on the units of the PID
+// output, which we fix when we design the speed loop.
+#pragma once
+#include <stdint.h>
+
+namespace cfg {
+
+// --- Serial link to the laptop (UART0 on GPIO 1/3, via the board's USB bridge) ---
+constexpr uint32_t UART_BAUD = 115200;          // [protocol]
+constexpr uint16_t UART_RX_BUFFER_BYTES = 1024; // headroom if the comms task is briefly delayed
+
+// --- Network (WiFi build only): the ESP32 listens, ROS connects out to it ---
+constexpr uint16_t TCP_PORT = 5000;              // the serial_bridge connects to <robot ip>:5000
+
+// --- Timing ---
+constexpr uint32_t CONTROL_PERIOD_MS = 10;       // 100 Hz control loop
+constexpr uint32_t SENSOR_DATA_PERIOD_MS = 20;   // 50 Hz SENSOR_DATA        [protocol]
+constexpr uint32_t STATUS_PERIOD_MS = 500;       // 2 Hz STATUS (+ on change) [protocol]
+constexpr uint32_t DRAWER_STATUS_PERIOD_MS = 1000;  // 1 Hz (+ on change)    [protocol]
+constexpr uint32_t VITALS_PERIOD_MS = 1000;      // 1 Hz while measuring      [protocol]
+constexpr uint32_t DRIVE_WATCHDOG_MS = 500;      // no DRIVE_CMD for this long -> motors stop [protocol]
+constexpr uint32_t FRAME_INTERBYTE_TIMEOUT_MS = 50;  // drop a partial frame  [protocol]
+
+// --- Safety thresholds (forward motion only; see protocol.md section 7) ---
+constexpr uint16_t OBST_SLOW_MM = 400;           // within 40 cm: limit forward speed  [protocol]
+constexpr uint16_t OBST_STOP_MM = 150;           // within 15 cm: block forward motion [protocol]
+constexpr int16_t SLOW_FORWARD_MMPS = 100;       // forward speed limit when slowed    [protocol]
+constexpr int16_t MAX_WHEEL_SPEED_MMPS = 300;    // overall speed cap (0.3 m/s)
+
+// --- Drive geometry and encoders ---
+constexpr float WHEEL_DIAMETER_MM = 100.0f;      // TODO(calibrate): planned size, measure the real wheel
+constexpr float ENC_COUNTS_PER_WHEEL_REV = 2000.0f;  // TODO(calibrate): unknown until the motor arrives
+                                                 // (count at 4x quadrature, measured at the wheel output)
+
+// --- Motor PWM (L298N) ---
+constexpr uint32_t MOTOR_PWM_HZ = 5000;          // TODO(calibrate): the L298N dislikes 20 kHz; compare heat/linearity
+constexpr uint8_t MOTOR_PWM_BITS = 10;           // 0..1023
+
+// --- Servos / drawers ---
+constexpr uint8_t DRAWER_COUNT = 3;              // set to 2 if only two drawers are built
+constexpr uint32_t SERVO_PWM_HZ = 50;
+constexpr uint8_t SERVO_PWM_BITS = 14;
+constexpr uint16_t SERVO_MIN_US = 500;           // TODO(calibrate): pulse width at 0 degrees
+constexpr uint16_t SERVO_MAX_US = 2400;          // TODO(calibrate): pulse width at 180 degrees
+constexpr uint8_t SERVO_LOCKED_DEG[DRAWER_COUNT] = {0, 0, 0};    // TODO(calibrate): per linkage
+constexpr uint8_t SERVO_OPEN_DEG[DRAWER_COUNT] = {90, 90, 90};   // TODO(calibrate): per linkage
+constexpr uint32_t SERVO_TRAVEL_MS = 1500;       // TODO(calibrate): time we assume a move takes (no limit switches)
+
+// --- Ultrasonics ---
+constexpr uint32_t ECHO_TIMEOUT_US = 12000;      // about 2 m round trip; no echo by then = no valid reading
+constexpr uint32_t ULTRASONIC_SLOT_MS = 15;      // one sensor per slot, sequentially, so they never overlap
+                                                 // (3 sensors x 15 ms = about 22 Hz each)
+constexpr uint16_t RANGE_INVALID_MM = 0xFFFF;    // [protocol]
+
+// --- I2C ---
+constexpr uint32_t I2C_CLOCK_HZ = 100000;        // start at 100 kHz
+constexpr uint16_t I2C_TIMEOUT_MS = 20;          // a hung device must not stall the bus forever
+constexpr uint8_t ADDR_MPU6050 = 0x68;           // AD0 tied to GND
+constexpr uint8_t ADDR_MAX30102 = 0x57;
+constexpr uint8_t ADDR_MLX90614 = 0x5A;
+constexpr uint8_t ADDR_MAX30205 = 0x48;
+
+// --- Battery sense (divider 100k top / 27k bottom) ---
+constexpr float BATT_DIV_TOP_OHM = 100000.0f;
+constexpr float BATT_DIV_BOTTOM_OHM = 27000.0f;
+constexpr uint16_t BATT_LOW_MV = 10500;          // TODO(calibrate): decide the warning level (3S pack)
+
+// --- Skeleton phase: values for the FAKE data (removed as real drivers arrive) ---
+constexpr uint32_t GYRO_CAL_MS = 2000;           // protocol.md: robot stationary for about 2 s
+constexpr float WHEELBASE_MM = 200.0f;           // TODO(calibrate): only used for the fake gyro rate
+constexpr uint16_t FAKE_RANGE_MM = 1500;         // what the fake ultrasonics report ("path clear")
+
+// --- Queues between the tasks ---
+constexpr uint8_t CMD_QUEUE_LEN = 8;             // comms -> control: events
+constexpr uint8_t TX_QUEUE_LEN = 16;             // control/comms -> comms: frames to send
+
+// --- FreeRTOS tasks (stack sizes are in bytes on ESP32) ---
+constexpr uint32_t TASK_STACK_BYTES = 4096;      // TODO(calibrate): check high-water marks during bring-up
+constexpr uint8_t PRIO_CONTROL = 3;              // highest: fixed-rate loop
+constexpr uint8_t PRIO_COMMS = 2;
+constexpr uint8_t PRIO_SENSORS = 1;              // lowest: slow, may block
+
+}  // namespace cfg

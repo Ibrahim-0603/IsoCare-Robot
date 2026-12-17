@@ -1,0 +1,385 @@
+// Unit tests for lib/control (dispatcher + controller). Run on the PC with: pio test -e native
+#include <string.h>
+#include <unity.h>
+
+#include "controller.h"
+#include "dispatcher.h"
+#include "frame.h"
+#include "message.h"
+
+using namespace ctl;
+using proto::AckStatus;
+namespace sf = proto::status_flag;
+
+void setUp() {}
+void tearDown() {}
+
+// ------------------------------------------------------------------ helpers
+
+static proto::Frame make_frame(uint8_t type, const uint8_t* payload, uint8_t len) {
+  proto::Frame f{};
+  f.type = type;
+  f.len = len;
+  if (len) memcpy(f.payload, payload, len);
+  return f;
+}
+
+static ControllerConfig test_config() {
+  ControllerConfig c{};
+  c.max_wheel_mmps = 300;
+  c.watchdog_ms = 500;
+  c.sensor_period_ms = 20;
+  c.status_period_ms = 500;
+  c.gyro_cal_ms = 2000;
+  c.ticks_per_mm = 10.0f;
+  c.wheelbase_mm = 200.0f;
+  c.fake_range_mm = 1500;
+  return c;
+}
+
+static Event drive(int16_t l, int16_t r) {
+  Event e{};
+  e.kind = Event::Kind::Drive;
+  e.drive = proto::DriveCmd{l, r};
+  return e;
+}
+static Event system_cmd(proto::SystemCommand c) {
+  Event e{};
+  e.kind = Event::Kind::System;
+  e.system = proto::SystemCmd{c};
+  return e;
+}
+static Event link_lost() {
+  Event e{};
+  e.kind = Event::Kind::LinkLost;
+  return e;
+}
+
+// Drives a Controller like the control task does, and records what it sends.
+struct Harness {
+  Controller ctl;
+  uint32_t now;
+  int sensor_count = 0, status_count = 0, ack_count = 0;
+  proto::SensorData last_sensor{};
+  proto::Status last_status{};
+  proto::Ack last_ack{};
+
+  explicit Harness(uint32_t boot) : ctl(test_config(), boot), now(boot) {}
+
+  void consume(const TxBatch& b) {
+    for (size_t i = 0; i < b.count; ++i) {
+      const TxFrame& f = b.frames[i];
+      const uint8_t type = f.bytes[1], len = f.bytes[2];
+      const uint8_t* payload = f.bytes + 3;
+      if (type == static_cast<uint8_t>(proto::MsgType::SensorData)) {
+        TEST_ASSERT_TRUE(proto::decode(payload, len, last_sensor) == AckStatus::Ok);
+        ++sensor_count;
+      } else if (type == static_cast<uint8_t>(proto::MsgType::Status)) {
+        TEST_ASSERT_TRUE(proto::decode(payload, len, last_status) == AckStatus::Ok);
+        ++status_count;
+      } else if (type == static_cast<uint8_t>(proto::MsgType::Ack)) {
+        TEST_ASSERT_TRUE(proto::decode(payload, len, last_ack) == AckStatus::Ok);
+        ++ack_count;
+      } else {
+        TEST_FAIL_MESSAGE("controller produced an unexpected frame type");
+      }
+      // Every frame the controller makes must be a valid wire frame.
+      proto::Parser p;
+      bool got = false;
+      for (size_t k = 0; k < f.len; ++k) got = p.feed(f.bytes[k], 0) || got;
+      TEST_ASSERT_TRUE(got);
+    }
+  }
+
+  void send(const Event& e) {
+    TxBatch b;
+    ctl.apply(e, now, b);
+    consume(b);
+  }
+  void step() {
+    TxBatch b;
+    ctl.step(now, b);
+    consume(b);
+  }
+  // Steps every 10 ms for `ms` milliseconds. If heartbeat, resends a drive command every 50 ms.
+  void run(uint32_t ms, bool heartbeat = false, int16_t l = 0, int16_t r = 0) {
+    for (uint32_t t = 0; t < ms; t += 10) {
+      if (heartbeat && t % 50 == 0) send(drive(l, r));
+      step();
+      now += 10;
+    }
+  }
+};
+
+// --------------------------------------------------------------- dispatcher
+
+void test_dispatch_valid_drive_gives_event_and_no_ack() {
+  const uint8_t payload[] = {0x00, 0xC8, 0xFF, 0x38};  // 200, -200
+  Dispatch d = dispatch(make_frame(0x01, payload, 4));
+  TEST_ASSERT_TRUE(d.event.kind == Event::Kind::Drive);
+  TEST_ASSERT_EQUAL_INT16(200, d.event.drive.left_mmps);
+  TEST_ASSERT_EQUAL_INT16(-200, d.event.drive.right_mmps);
+  TEST_ASSERT_FALSE(d.reply);  // DRIVE_CMD is never ACKed
+}
+
+void test_dispatch_malformed_drive_is_dropped_silently() {
+  const uint8_t payload[] = {0x00, 0xC8, 0x00};  // 3 bytes instead of 4
+  Dispatch d = dispatch(make_frame(0x01, payload, 3));
+  TEST_ASSERT_TRUE(d.event.kind == Event::Kind::None);
+  TEST_ASSERT_FALSE(d.reply);
+}
+
+void test_dispatch_valid_system_cmd_gives_event() {
+  const uint8_t payload[] = {0x02};
+  Dispatch d = dispatch(make_frame(0x04, payload, 1));
+  TEST_ASSERT_TRUE(d.event.kind == Event::Kind::System);
+  TEST_ASSERT_TRUE(d.event.system.command == proto::SystemCommand::ClearFault);
+  TEST_ASSERT_FALSE(d.reply);  // the controller makes this ACK, it knows the state
+}
+
+void test_dispatch_bad_system_cmd_gets_bad_payload_ack() {
+  const uint8_t payload[] = {0x09};
+  Dispatch d = dispatch(make_frame(0x04, payload, 1));
+  TEST_ASSERT_TRUE(d.event.kind == Event::Kind::None);
+  TEST_ASSERT_TRUE(d.reply);
+  TEST_ASSERT_EQUAL_UINT8(0x04, d.ack.acked_type);
+  TEST_ASSERT_TRUE(d.ack.status == AckStatus::BadPayload);
+
+  d = dispatch(make_frame(0x04, nullptr, 0));  // empty payload
+  TEST_ASSERT_TRUE(d.reply && d.ack.status == AckStatus::BadPayload);
+}
+
+void test_dispatch_unknown_and_unimplemented_types_get_unknown_type_ack() {
+  const uint8_t payload[] = {0x00, 0x00, 0x00};
+  const uint8_t types[] = {0x00, 0x02, 0x03, 0x05, 0x7F, 0x81, 0x82, 0xFF};  // 0x02/0x03: slice 2
+  for (uint8_t t : types) {
+    Dispatch d = dispatch(make_frame(t, payload, 3));
+    TEST_ASSERT_TRUE_MESSAGE(d.reply, "must reply");
+    TEST_ASSERT_TRUE(d.event.kind == Event::Kind::None);
+    TEST_ASSERT_EQUAL_UINT8(t, d.ack.acked_type);
+    TEST_ASSERT_TRUE(d.ack.status == AckStatus::UnknownType);
+  }
+}
+
+// --------------------------------------------------------------- controller
+
+void test_first_step_announces_itself() {
+  Harness h(5000);
+  h.step();
+  TEST_ASSERT_EQUAL_INT(1, h.sensor_count);
+  TEST_ASSERT_EQUAL_INT(1, h.status_count);
+  TEST_ASSERT_EQUAL_UINT32(5000, h.last_sensor.t_ms);
+}
+
+void test_sensor_data_is_50_hz() {
+  Harness h(1000);
+  h.run(1000);
+  TEST_ASSERT_EQUAL_INT(50, h.sensor_count);
+}
+
+void test_sensor_cadence_survives_millisecond_wrap() {
+  Harness h(0xFFFFFF00u);  // the 32-bit counter wraps 256 ms into the run
+  h.run(1000, true, 100, 100);
+  TEST_ASSERT_EQUAL_INT(50, h.sensor_count);
+  TEST_ASSERT_EQUAL_INT(0, h.last_status.flags & sf::kWatchdog);  // heartbeat kept the watchdog quiet
+}
+
+void test_late_step_does_not_burst() {
+  Harness h(0);
+  h.step();                 // t = 0
+  h.now = 300;              // the task stalled for 300 ms
+  const int before = h.sensor_count;
+  h.step();
+  TEST_ASSERT_EQUAL_INT(before + 1, h.sensor_count);  // one frame, not fifteen
+  h.now = 310;
+  h.step();
+  TEST_ASSERT_EQUAL_INT(before + 1, h.sensor_count);  // and the schedule restarted from now
+  h.now = 320;
+  h.step();
+  TEST_ASSERT_EQUAL_INT(before + 2, h.sensor_count);
+}
+
+void test_ticks_follow_commanded_speed() {
+  Harness h(0);
+  h.run(1000, true, 200, 200);
+  // 200 mm/s * 10 ticks/mm = 2000 ticks/s, sampled at the last frame's own timestamp.
+  TEST_ASSERT_INT32_WITHIN(2, 2 * static_cast<int32_t>(h.last_sensor.t_ms), h.last_sensor.left_ticks);
+  TEST_ASSERT_INT32_WITHIN(2, 2 * static_cast<int32_t>(h.last_sensor.t_ms), h.last_sensor.right_ticks);
+  TEST_ASSERT_TRUE(h.last_sensor.left_ticks > 1800);
+}
+
+void test_reverse_gives_negative_ticks_and_speed_is_clamped() {
+  Harness h(0);
+  h.run(1000, true, -1000, 1000);  // far above the 300 mm/s cap
+  TEST_ASSERT_INT32_WITHIN(3, -3 * static_cast<int32_t>(h.last_sensor.t_ms), h.last_sensor.left_ticks);
+  TEST_ASSERT_INT32_WITHIN(3, 3 * static_cast<int32_t>(h.last_sensor.t_ms), h.last_sensor.right_ticks);
+  TEST_ASSERT_EQUAL_INT16(-300, h.ctl.left_cmd_mmps());
+  TEST_ASSERT_EQUAL_INT16(300, h.ctl.right_cmd_mmps());
+}
+
+void test_watchdog_stops_motors_after_500_ms_and_reports_immediately() {
+  Harness h(0);
+  h.run(100);                       // t = 0..90, no commands yet
+  h.send(drive(200, 200));          // t = 100
+  h.run(500);                       // steps at 100..590, leaving now = 600
+  TEST_ASSERT_EQUAL_INT(0, h.ctl.flags() & sf::kWatchdog);
+  const int32_t moving = h.last_sensor.left_ticks;
+  TEST_ASSERT_TRUE(moving > 0);
+  const int statuses_before = h.status_count;
+
+  h.step();                         // t = 600: exactly 500 ms since the command
+  TEST_ASSERT_TRUE(h.ctl.flags() & sf::kWatchdog);
+  TEST_ASSERT_EQUAL_INT(statuses_before + 1, h.status_count);  // sent on change, not at the next 2 Hz tick
+  TEST_ASSERT_TRUE(h.last_status.flags & sf::kWatchdog);
+
+  h.now += 10;
+  h.run(200);                       // stopped: ticks no longer grow
+  const int32_t frozen = h.last_sensor.left_ticks;
+  h.run(200);
+  TEST_ASSERT_EQUAL_INT32(frozen, h.last_sensor.left_ticks);
+}
+
+void test_watchdog_not_tripped_just_before_500_ms() {
+  Harness h(0);
+  h.send(drive(100, 100));          // t = 0
+  h.now = 499;
+  h.step();
+  TEST_ASSERT_EQUAL_INT(0, h.ctl.flags() & sf::kWatchdog);
+  h.now = 500;
+  h.step();
+  TEST_ASSERT_TRUE(h.ctl.flags() & sf::kWatchdog);
+}
+
+void test_next_valid_drive_clears_watchdog_and_motion_resumes() {
+  Harness h(0);
+  h.send(drive(200, 200));
+  h.run(700);                       // watchdog trips at 500
+  TEST_ASSERT_TRUE(h.ctl.flags() & sf::kWatchdog);
+  const int32_t stopped = h.last_sensor.left_ticks;
+
+  h.send(drive(200, 200));          // t = 700
+  h.step();
+  TEST_ASSERT_EQUAL_INT(0, h.ctl.flags() & sf::kWatchdog);
+  TEST_ASSERT_EQUAL_INT(0, h.last_status.flags & sf::kWatchdog);  // STATUS reflects the clear
+  h.now += 10;
+  h.run(100, true, 200, 200);
+  TEST_ASSERT_TRUE(h.last_sensor.left_ticks > stopped);
+}
+
+void test_watchdog_runs_from_boot_when_no_command_ever_arrives() {
+  Harness h(1000);
+  h.run(500);                       // steps at 1000..1490, leaving now = 1500
+  TEST_ASSERT_EQUAL_INT(0, h.ctl.flags() & sf::kWatchdog);
+  h.step();                         // 1500: exactly 500 ms after boot
+  TEST_ASSERT_TRUE(h.ctl.flags() & sf::kWatchdog);
+}
+
+void test_link_lost_stops_motors_at_once() {
+  Harness h(0);
+  h.run(200, true, 200, 200);
+  TEST_ASSERT_EQUAL_INT(0, h.ctl.flags() & sf::kWatchdog);
+  h.send(link_lost());              // well inside the 500 ms window
+  h.step();
+  TEST_ASSERT_TRUE(h.ctl.flags() & sf::kWatchdog);
+  TEST_ASSERT_EQUAL_INT16(0, h.ctl.left_cmd_mmps());
+  const int32_t frozen = h.last_sensor.left_ticks;
+  h.now += 10;
+  h.run(100);
+  TEST_ASSERT_EQUAL_INT32(frozen, h.last_sensor.left_ticks);
+}
+
+void test_fake_gyro_sign_and_scale() {
+  Harness h(0);
+  h.run(100, true, -200, 200);      // right faster than left: counter-clockwise, positive
+  // omega = 400 / 200 = 2 rad/s = 114.59 deg/s = 11459 in units of 0.01 deg/s
+  TEST_ASSERT_INT16_WITHIN(1, 11459, h.last_sensor.gyro_z_cdps);
+
+  Harness g(0);
+  g.run(100, true, 200, -200);
+  TEST_ASSERT_INT16_WITHIN(1, -11459, g.last_sensor.gyro_z_cdps);
+
+  Harness s(0);
+  s.run(100, true, 150, 150);       // straight: no rotation
+  TEST_ASSERT_EQUAL_INT16(0, s.last_sensor.gyro_z_cdps);
+}
+
+void test_fake_ranges_report_the_configured_distance() {
+  Harness h(0);
+  h.step();
+  TEST_ASSERT_EQUAL_UINT16(1500, h.last_sensor.range_front_mm);
+  TEST_ASSERT_EQUAL_UINT16(1500, h.last_sensor.range_left_mm);
+  TEST_ASSERT_EQUAL_UINT16(1500, h.last_sensor.range_right_mm);
+}
+
+void test_status_repeats_at_2_hz_when_nothing_changes() {
+  Harness h(0);
+  h.run(2000, true, 100, 100);      // heartbeat: no flag ever changes
+  TEST_ASSERT_EQUAL_INT(4, h.status_count);  // t = 0, 500, 1000, 1500
+  TEST_ASSERT_EQUAL_UINT16(0, h.last_status.battery_mv);
+}
+
+void test_gyro_recalibration_flow() {
+  Harness h(0);
+  h.send(system_cmd(proto::SystemCommand::RecalibrateGyro));
+  TEST_ASSERT_EQUAL_INT(1, h.ack_count);
+  TEST_ASSERT_EQUAL_UINT8(0x04, h.last_ack.acked_type);
+  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::Ok);
+
+  h.run(100, true, 0, 0);
+  TEST_ASSERT_TRUE(h.last_status.flags & sf::kGyroCal);     // STATUS shows GYRO_CAL while running
+
+  h.send(system_cmd(proto::SystemCommand::RecalibrateGyro));  // asked again while running
+  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::Busy);
+
+  h.run(2000, true, 0, 0);                                    // well past the 2 s
+  TEST_ASSERT_EQUAL_INT(0, h.last_status.flags & sf::kGyroCal);
+
+  h.send(system_cmd(proto::SystemCommand::RecalibrateGyro));
+  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::Ok);       // free again
+}
+
+void test_clear_fault_and_soft_reset() {
+  Harness h(0);
+  h.send(system_cmd(proto::SystemCommand::ClearFault));
+  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::Ok);
+  TEST_ASSERT_FALSE(h.ctl.reboot_requested());
+
+  h.send(system_cmd(proto::SystemCommand::SoftReset));
+  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::Ok);       // ACK first...
+  TEST_ASSERT_TRUE(h.ctl.reboot_requested());                 // ...then the glue reboots
+}
+
+void test_events_with_kind_none_do_nothing() {
+  Harness h(0);
+  Event e{};
+  e.kind = Event::Kind::None;
+  h.send(e);
+  TEST_ASSERT_EQUAL_INT(0, h.ack_count);
+}
+
+int main(int, char**) {
+  UNITY_BEGIN();
+  RUN_TEST(test_dispatch_valid_drive_gives_event_and_no_ack);
+  RUN_TEST(test_dispatch_malformed_drive_is_dropped_silently);
+  RUN_TEST(test_dispatch_valid_system_cmd_gives_event);
+  RUN_TEST(test_dispatch_bad_system_cmd_gets_bad_payload_ack);
+  RUN_TEST(test_dispatch_unknown_and_unimplemented_types_get_unknown_type_ack);
+  RUN_TEST(test_first_step_announces_itself);
+  RUN_TEST(test_sensor_data_is_50_hz);
+  RUN_TEST(test_sensor_cadence_survives_millisecond_wrap);
+  RUN_TEST(test_late_step_does_not_burst);
+  RUN_TEST(test_ticks_follow_commanded_speed);
+  RUN_TEST(test_reverse_gives_negative_ticks_and_speed_is_clamped);
+  RUN_TEST(test_watchdog_stops_motors_after_500_ms_and_reports_immediately);
+  RUN_TEST(test_watchdog_not_tripped_just_before_500_ms);
+  RUN_TEST(test_next_valid_drive_clears_watchdog_and_motion_resumes);
+  RUN_TEST(test_watchdog_runs_from_boot_when_no_command_ever_arrives);
+  RUN_TEST(test_link_lost_stops_motors_at_once);
+  RUN_TEST(test_fake_gyro_sign_and_scale);
+  RUN_TEST(test_fake_ranges_report_the_configured_distance);
+  RUN_TEST(test_status_repeats_at_2_hz_when_nothing_changes);
+  RUN_TEST(test_gyro_recalibration_flow);
+  RUN_TEST(test_clear_fault_and_soft_reset);
+  RUN_TEST(test_events_with_kind_none_do_nothing);
+  return UNITY_END();
+}
