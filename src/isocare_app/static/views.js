@@ -91,7 +91,7 @@ function patientForm(patient, onDone) {
       save));
 }
 
-function patientCard(p, onEdit) {
+function patientCard(p, onEdit, onDischarge) {
   return h('article', { class: 'card' },
     h('div', { class: 'item-head' },
       p.bed_id ? h('span', { class: 'bed-tag' }, p.bed_id) : null,
@@ -104,7 +104,10 @@ function patientCard(p, onEdit) {
     p.allergies
       ? h('p', { class: 'box bad' }, `Allergic to: ${p.allergies}`)
       : h('p', { class: 'muted small' }, 'No allergies recorded'),
-    h('p', { class: 'muted small' }, `Admitted: ${fmtTime(p.admitted_at)}`));
+    h('p', { class: 'muted small' }, `Admitted: ${fmtTime(p.admitted_at)}`),
+    p.bed_id && h('div', { class: 'row' },
+      h('button', { class: 'btn', type: 'button', onclick: (event) => onDischarge(event.currentTarget) },
+        `Discharge from Bed ${p.bed_id}`)));
 }
 
 function patientsView() {
@@ -139,7 +142,9 @@ function patientsView() {
         h('h1', {}, 'Patients'),
         h('button', { class: 'btn primary', type: 'button', onclick: () => open('') },
           'Add patient')),
-      patients.length ? patients.map((p) => patientCard(p, () => open(p.id)))
+      patients.length ? patients.map((p) => patientCard(p, () => open(p.id),
+        (button) => saving(button, () => api('PUT', `/api/patients/${encodeURIComponent(p.id)}`,
+          { bed_id: '' }), `${p.name} is off Bed ${p.bed_id}`, load)))
         : h('p', { class: 'muted' }, 'No patients yet. Press Add patient.'));
   }
   load();
