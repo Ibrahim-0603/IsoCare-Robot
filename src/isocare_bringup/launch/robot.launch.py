@@ -86,8 +86,10 @@ def generate_launch_description():
             condition=IfCondition(use_stubs),
         ),
         Node(
-            package='isocare_decision', 
-            executable='decision_engine', 
+            package='isocare_decision',
+            executable='decision_engine',
             name='decision_engine',
-            output='screen'),
+            output='screen',
+            condition=UnlessCondition(use_stubs),
+        ),
     ])
