@@ -1,10 +1,11 @@
 // IsoCare camera firmware for the AI-Thinker ESP32-CAM.
 // GET http://<ip>/capture returns one JPEG (640x480).
 #include <Arduino.h>
-#include <WebServer.h>
 #include <WiFi.h>
 #include <esp_camera.h>
+#include <esp_http_server.h>
 #include <esp_timer.h>
+#include <esp_wifi.h>
 
 #include "secrets.h"
 
@@ -16,7 +17,7 @@ static const int FLASH_LED_PIN = 4;
 static const uint32_t WIFI_RETRY_MS = 10000;
 static const uint32_t IP_PRINT_MS = 5000;
 
-static WebServer server(80);
+static httpd_handle_t httpd = nullptr;
 
 static bool startCamera()
 {
@@ -42,7 +43,7 @@ static bool startCamera()
 
   config.ledc_channel = LEDC_CHANNEL_0;
   config.ledc_timer = LEDC_TIMER_0;
-  config.xclk_freq_hz = 20000000;
+  config.xclk_freq_hz = 10000000;
 
   config.pixel_format = PIXFORMAT_JPEG;
   config.frame_size = FRAMESIZE_VGA;
@@ -64,27 +65,46 @@ static bool startCamera()
   return true;
 }
 
-static void handleCapture()
+static esp_err_t handleCapture(httpd_req_t *req)
 {
   camera_fb_t *frame = esp_camera_fb_get();
   if (frame == nullptr)
   {
-    server.send(503, "text/plain", "capture failed");
-    return;
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "capture failed");
+    return ESP_FAIL;
   }
 
   // How old the frame already is when we start sending it.
   const int64_t takenUs =
       static_cast<int64_t>(frame->timestamp.tv_sec) * 1000000 + frame->timestamp.tv_usec;
-  const long ageMs = static_cast<long>((esp_timer_get_time() - takenUs) / 1000);
+  char ageStr[16];
+  snprintf(ageStr, sizeof(ageStr), "%ld",
+           static_cast<long>((esp_timer_get_time() - takenUs) / 1000));
 
-  server.sendHeader("Cache-Control", "no-store");
-  server.sendHeader("X-Frame-Age-Ms", String(ageMs));
-  server.setContentLength(frame->len);
-  server.send(200, "image/jpeg", "");
-  server.sendContent(reinterpret_cast<const char *>(frame->buf), frame->len);
+  httpd_resp_set_type(req, "image/jpeg");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  httpd_resp_set_hdr(req, "X-Frame-Age-Ms", ageStr);
+  const esp_err_t res =
+      httpd_resp_send(req, reinterpret_cast<const char *>(frame->buf), frame->len);
 
   esp_camera_fb_return(frame);
+  return res;
+}
+
+static void startServer()
+{
+  httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+  cfg.server_port = 80;
+
+  httpd_uri_t uri = {};
+  uri.uri = "/capture";
+  uri.method = HTTP_GET;
+  uri.handler = handleCapture;
+
+  if (httpd_start(&httpd, &cfg) == ESP_OK)
+  {
+    httpd_register_uri_handler(httpd, &uri);
+  }
 }
 
 void setup()
@@ -105,12 +125,11 @@ void setup()
   }
 
   WiFi.mode(WIFI_STA);
+  esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
   WiFi.setSleep(false); // power saving adds delay
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
-
-  server.on("/capture", HTTP_GET, handleCapture);
-  server.begin();
+  startServer();
 }
 
 void loop()
@@ -122,7 +141,6 @@ void loop()
   if (WiFi.status() == WL_CONNECTED)
   {
     lastOkMs = now;
-    server.handleClient();
   }
   else if (now - lastOkMs >= WIFI_RETRY_MS)
   {
