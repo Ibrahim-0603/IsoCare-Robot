@@ -38,12 +38,23 @@ Controller::Controller(const ControllerConfig& cfg, uint32_t boot_ms)
       status_sent_(false),
       gyro_cal_(false),
       gyro_cal_end_ms_(0),
-      reboot_(false) {}
+      reboot_(false),
+      ranges_{cfg.fake_range_mm, cfg.fake_range_mm, cfg.fake_range_mm},
+      last_range_ms_(boot_ms),  // like the watchdog: silence counts from boot
+      range_fault_(false),
+      no_echo_active_(false),
+      no_echo_since_ms_(0),
+      obst_(ObstacleState::Clear),
+      left_out_(0),
+      right_out_(0) {}
 
 uint16_t Controller::flags() const {
   uint16_t f = 0;
   if (watchdog_) f |= proto::status_flag::kWatchdog;
   if (gyro_cal_) f |= proto::status_flag::kGyroCal;
+  if (obst_ == ObstacleState::Slow) f |= proto::status_flag::kObstSlow;
+  if (obst_ == ObstacleState::Stop) f |= proto::status_flag::kObstStop;
+  if (range_fault_) f |= proto::status_flag::kRangeFault;
   return f;
 }
 
@@ -103,9 +114,32 @@ void Controller::step(uint32_t now_ms, TxBatch& out) {
   }
   if (gyro_cal_ && reached(now_ms, gyro_cal_end_ms_)) gyro_cal_ = false;
 
-  // The speeds the wheels would really turn at: zero while the watchdog holds.
-  const int16_t left = watchdog_ ? 0 : left_cmd_;
-  const int16_t right = watchdog_ ? 0 : right_cmd_;
+  // Sensors silent: no new ranges for range_stale_ms. The last reading is trusted until then;
+  // after that the robot cannot see, so forward motion is blocked and RANGE_FAULT is set.
+  // The fault is live, not latched: it clears by itself when new ranges arrive.
+  range_fault_ = c_.range_stale_ms != 0 && static_cast<uint32_t>(now_ms - last_range_ms_) >= c_.range_stale_ms;
+
+  if (range_fault_) {
+    no_echo_active_ = false;  // the no-echo wait starts over once readings come back
+  } else {
+    // How long has the front been reporting "no echo" in a row?
+    if (ranges_.front_mm != kRangeInvalid) {
+      no_echo_active_ = false;
+    } else if (!no_echo_active_) {
+      no_echo_active_ = true;
+      no_echo_since_ms_ = now_ms;
+    }
+    const uint32_t no_echo_ms = no_echo_active_ ? static_cast<uint32_t>(now_ms - no_echo_since_ms_) : 0;
+    obst_ = classify_obstacle(ranges_.front_mm, obst_, c_.obstacle, no_echo_ms);
+  }
+
+  // The speeds the wheels would really turn at: zero while the watchdog holds, then
+  // limited by the obstacle rule (only forward motion is limited, see obstacle.h).
+  int16_t left = watchdog_ ? 0 : left_cmd_;
+  int16_t right = watchdog_ ? 0 : right_cmd_;
+  limit_forward(range_fault_ ? ObstacleState::Stop : obst_, c_.obstacle, left, right);
+  left_out_ = left;
+  right_out_ = right;
 
   // FAKE motion: integrate speed into ticks. Replaced by real encoder counts later.
   const double dt_s = dt_ms / 1000.0;
@@ -128,9 +162,10 @@ void Controller::step(uint32_t now_ms, TxBatch& out) {
     if (gyro < -32768.0) gyro = -32768.0;
     m.gyro_z_cdps = static_cast<int16_t>(lround(gyro));
 
-    m.range_front_mm = c_.fake_range_mm;
-    m.range_left_mm = c_.fake_range_mm;
-    m.range_right_mm = c_.fake_range_mm;
+    // Silent sensors: do not pass the old distances on as if they were current.
+    m.range_front_mm = range_fault_ ? kRangeInvalid : ranges_.front_mm;
+    m.range_left_mm = range_fault_ ? kRangeInvalid : ranges_.left_mm;
+    m.range_right_mm = range_fault_ ? kRangeInvalid : ranges_.right_mm;
     out.add(m);
 
     next_sensor_ms_ += c_.sensor_period_ms;

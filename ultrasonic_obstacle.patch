@@ -1,0 +1,1109 @@
+diff --git a/Docs/esp32_pinmap.md b/Docs/esp32_pinmap.md
+index a19c20f..2bcbb60 100644
+--- a/Docs/esp32_pinmap.md
++++ b/Docs/esp32_pinmap.md
+@@ -1,6 +1,6 @@
+ # IsoCare ESP32 Pin Map
+ 
+-**Status:** draft v0.1 (Nov 17, 2026). Verify against the silkscreen of the actual board before wiring.
++**Status:** draft v0.2 (Dec 18, 2026). Changes since v0.1: right ultrasonic TRIG/ECHO swapped (as wired, matches `pins.h`); GPIO 32 is now the HW-827 pulse sensor instead of battery sense; MAX30102 and MAX30205 dropped, INA219 added on I2C. Verify against the silkscreen of the actual board before wiring.
+ 
+ Assumes a 38-pin ESP32 dev board with an ESP32-WROOM-32 module. On a WROVER module, GPIO 16 and 17 are not available.
+ 
+@@ -19,16 +19,16 @@ Assumes a 38-pin ESP32 dev board with an ESP32-WROOM-32 module. On a WROVER modu
+ | SERVO_1 | 18 | out, PWM 50 Hz | Drawer 1 servo | 5 V rail power |
+ | SERVO_2 | 19 | out, PWM 50 Hz | Drawer 2 servo | |
+ | SERVO_3 | 23 | out, PWM 50 Hz | Drawer 3 servo | Spare if only 2 drawers |
+-| I2C_SDA | 21 | i/o | MPU6050, MAX30102, MLX90614, MAX30205 | Start at 100 kHz |
+-| I2C_SCL | 22 | out | Same four devices | |
++| I2C_SDA | 21 | i/o | MPU6050, INA219, MLX90614 | Start at 100 kHz |
++| I2C_SCL | 22 | out | Same three devices | |
+ | TRIG_F | 4 | out | Front HC-SR04 TRIG | |
+ | ECHO_F | 17 | in | Front HC-SR04 ECHO | Through a 1 kΩ / 2 kΩ divider |
+ | TRIG_L | 14 | out | Left HC-SR04 TRIG | Pulses at boot, harmless for a trigger |
+ | ECHO_L | 16 | in | Left HC-SR04 ECHO | Divider |
+-| TRIG_R | 5 | out | Right HC-SR04 TRIG | Pulses at boot, harmless for a trigger |
+-| ECHO_R | 12 | in | Right HC-SR04 ECHO | Strapping pin: the echo idles low, which is what boot needs. Divider |
++| TRIG_R | 12 | out | Right HC-SR04 TRIG | Swapped from v0.1 so the echo is not on GPIO 12 (flash-voltage strapping pin). The trigger idles low, which is what boot needs |
++| ECHO_R | 5 | in | Right HC-SR04 ECHO | Divider. Pulses at boot, harmless for an echo input |
+ | ESTOP_SENSE | 33 | in, pull-up | E-stop NO contact to GND | Reads low when the E-stop is pressed |
+-| BATT_SENSE | 32 | ADC1 | Battery divider (100 kΩ top / 27 kΩ bottom) | Plus a 100 nF to GND. About 2.7 V at a full pack. The ADC is nonlinear, so calibrate |
++| PULSE_SIG | 32 | ADC1 | HW-827 pulse sensor, S pin | Power the sensor from 3V3, not 5 V (its output can swing above 3.3 V). Analog, so it must stay on an ADC1 pin |
+ 
+ That is 21 of the usable pins.
+ 
+@@ -52,11 +52,10 @@ Nothing else is free. If you need more pins (lid servo, buttons, LED ring), the
+ | Device | Address |
+ | --- | --- |
+ | MPU6050 | 0x68 |
+-| MAX30102 | 0x57 |
++| INA219 | 0x40 (default) |
+ | MLX90614 | 0x5A |
+-| MAX30205 | 0x48 (default) |
+ 
+-No clashes. Breakout boards bring their own pull-up resistors, and four in parallel can add up to a too-strong pull-up. If the bus misbehaves, remove pull-ups until the total is about 2 kΩ or more. If the vitals sensors end up on a puck at the end of a long coiled cable, keep that cable short, stay at 100 kHz, and expect to move the puck to its own bus.
++No clashes. The MAX30102 (0x57) and MAX30205 (0x48) are not available and are no longer used; heart rate comes from the HW-827 on GPIO 32 and there is no SpO2. Battery voltage comes from the INA219 (bus voltage only). Breakout boards bring their own pull-up resistors, and several in parallel can add up to a too-strong pull-up. If the bus misbehaves, remove pull-ups until the total is about 2 kΩ or more. If the vitals sensors end up on a puck at the end of a long coiled cable, keep that cable short, stay at 100 kHz, and expect to move the puck to its own bus.
+ 
+ ## Electrical rules
+ 
+@@ -76,4 +75,4 @@ No clashes. Breakout boards bring their own pull-up resistors, and four in paral
+ - Use the hardware pulse counters (PCNT) for quadrature decoding. Any GPIO can feed them, including the input-only pins.
+ - Use LEDC for the four motor PWM channels (20 kHz is a good starting point, above hearing) and the three servo channels (50 Hz).
+ - The default I2C pins (21, 22) are used as-is.
+-- ADC: no Wi-Fi is used, but BATT_SENSE is on ADC1 anyway, which keeps it usable in any case.
++- ADC: PULSE_SIG is on ADC1, which keeps it usable with Wi-Fi on. ADC2 (GPIO 0, 2, 4, 12, 13, 14, 15, 25, 26, 27) cannot be read while Wi-Fi is running.
+diff --git a/Firmware/IsoCare/include/config.h b/Firmware/IsoCare/include/config.h
+index b75941b..bf6cbc7 100644
+--- a/Firmware/IsoCare/include/config.h
++++ b/Firmware/IsoCare/include/config.h
+@@ -31,6 +31,9 @@ constexpr uint32_t FRAME_INTERBYTE_TIMEOUT_MS = 50;  // drop a partial frame  [p
+ constexpr uint16_t OBST_SLOW_MM = 400;           // within 40 cm: limit forward speed  [protocol]
+ constexpr uint16_t OBST_STOP_MM = 150;           // within 15 cm: block forward motion [protocol]
+ constexpr int16_t SLOW_FORWARD_MMPS = 100;       // forward speed limit when slowed    [protocol]
++constexpr uint16_t OBST_HYST_MM = 30;            // range must grow this much past a threshold to relax a state
++constexpr uint32_t OBST_NO_ECHO_RELEASE_MS = 3000;  // no echo this long in a row before Slow / Stop is released
++constexpr uint32_t RANGE_STALE_MS = 2000;        // sensors task silent this long: stop forward + RANGE_FAULT
+ constexpr int16_t MAX_WHEEL_SPEED_MMPS = 300;    // overall speed cap (0.3 m/s)
+ 
+ // --- Drive geometry and encoders ---
+@@ -56,6 +59,7 @@ constexpr uint32_t SERVO_TRAVEL_MS = 1500;       // TODO(calibrate): time we ass
+ constexpr uint32_t ECHO_TIMEOUT_US = 12000;      // about 2 m round trip; no echo by then = no valid reading
+ constexpr uint32_t ULTRASONIC_SLOT_MS = 15;      // one sensor per slot, sequentially, so they never overlap
+                                                  // (3 sensors x 15 ms = about 22 Hz each)
++constexpr uint32_t ULTRASONIC_TRIGGER_US = 10;   // HC-SR04 trigger pulse width
+ constexpr uint16_t RANGE_INVALID_MM = 0xFFFF;    // [protocol]
+ 
+ // --- I2C ---
+@@ -74,11 +78,11 @@ constexpr uint16_t BATT_LOW_MV = 10500;          // TODO(calibrate): decide the
+ // --- Skeleton phase: values for the FAKE data (removed as real drivers arrive) ---
+ constexpr uint32_t GYRO_CAL_MS = 2000;           // protocol.md: robot stationary for about 2 s
+ constexpr float WHEELBASE_MM = 200.0f;           // TODO(calibrate): only used for the fake gyro rate
+-constexpr uint16_t FAKE_RANGE_MM = 1500;         // what the fake ultrasonics report ("path clear")
+ 
+ // --- Queues between the tasks ---
+ constexpr uint8_t CMD_QUEUE_LEN = 8;             // comms -> control: events
+ constexpr uint8_t TX_QUEUE_LEN = 16;             // control/comms -> comms: frames to send
++constexpr uint8_t RANGE_QUEUE_LEN = 1;           // sensors -> control: ONLY the latest ranges (overwrite)
+ 
+ // --- FreeRTOS tasks (stack sizes are in bytes on ESP32) ---
+ constexpr uint32_t TASK_STACK_BYTES = 4096;      // TODO(calibrate): check high-water marks during bring-up
+diff --git a/Firmware/IsoCare/include/pins.h b/Firmware/IsoCare/include/pins.h
+index 16fe5c3..4847cb9 100644
+--- a/Firmware/IsoCare/include/pins.h
++++ b/Firmware/IsoCare/include/pins.h
+@@ -1,8 +1,11 @@
+ // pins.h - single source of truth for ESP32 GPIO assignments.
+ //
+-// Source: esp32_pinmap.md v0.1 (Nov 17, 2026), with ONE change:
+-//   TRIG_R / ECHO_R are swapped (TRIG_R = 12, ECHO_R = 5) so that the echo
+-//   line is not on GPIO 12, the flash-voltage boot-strapping pin.
++// Source: esp32_pinmap.md v0.1 (Nov 17, 2026), with TWO changes:
++//   1. TRIG_R / ECHO_R are swapped (TRIG_R = 12, ECHO_R = 5) so that the echo
++//      line is not on GPIO 12, the flash-voltage boot-strapping pin.
++//   2. (Dec 18) GPIO 32 is now PULSE_SIG, the HW-827 pulse sensor signal (it was
++//      BATT_SENSE). Battery voltage is read by an INA219 on the I2C bus instead,
++//      and the MAX30102 / MAX30205 are no longer used.
+ //
+ // This file must match the wiring. If a pin moves, change this file,
+ // esp32_pinmap.md and the wiring in the same commit.
+@@ -32,7 +35,7 @@ constexpr uint8_t SERVO_1 = 18;
+ constexpr uint8_t SERVO_2 = 19;
+ constexpr uint8_t SERVO_3 = 23;
+ 
+-// --- I2C bus: MPU6050, MAX30102, MLX90614, MAX30205 ---
++// --- I2C bus: MPU6050 (0x68), INA219 (0x40), MLX90614 (0x5A) ---
+ constexpr uint8_t I2C_SDA = 21;
+ constexpr uint8_t I2C_SCL = 22;
+ 
+@@ -44,9 +47,9 @@ constexpr uint8_t ECHO_L = 16;
+ constexpr uint8_t TRIG_R = 12;  // CHANGED from pin map (was ECHO_R)
+ constexpr uint8_t ECHO_R = 5;   // CHANGED from pin map (was TRIG_R)
+ 
+-// --- Safety and power sensing ---
++// --- Safety and vitals ---
+ constexpr uint8_t ESTOP_SENSE = 33;  // E-stop NO contact to GND, internal pull-up; low = pressed
+-constexpr uint8_t BATT_SENSE = 32;   // ADC1 channel 4, 100k / 27k divider + 100 nF
++constexpr uint8_t PULSE_SIG = 32;    // HW-827 pulse sensor S pin, ADC1 channel 4; power it from 3V3, never 5 V
+ 
+ // ---------------------------------------------------------------------------
+ // Compile-time check: no two functions may share a GPIO.
+@@ -59,7 +62,7 @@ constexpr uint8_t ALL[] = {
+     SERVO_1, SERVO_2, SERVO_3,
+     I2C_SDA, I2C_SCL,
+     TRIG_F, ECHO_F, TRIG_L, ECHO_L, TRIG_R, ECHO_R,
+-    ESTOP_SENSE, BATT_SENSE,
++    ESTOP_SENSE, PULSE_SIG,
+ };
+ 
+ constexpr unsigned COUNT = sizeof(ALL) / sizeof(ALL[0]);
+diff --git a/Firmware/IsoCare/lib/controller/controller.cpp b/Firmware/IsoCare/lib/controller/controller.cpp
+index a9a04c7..94bb625 100644
+--- a/Firmware/IsoCare/lib/controller/controller.cpp
++++ b/Firmware/IsoCare/lib/controller/controller.cpp
+@@ -38,12 +38,23 @@ Controller::Controller(const ControllerConfig& cfg, uint32_t boot_ms)
+       status_sent_(false),
+       gyro_cal_(false),
+       gyro_cal_end_ms_(0),
+-      reboot_(false) {}
++      reboot_(false),
++      ranges_{cfg.fake_range_mm, cfg.fake_range_mm, cfg.fake_range_mm},
++      last_range_ms_(boot_ms),  // like the watchdog: silence counts from boot
++      range_fault_(false),
++      no_echo_active_(false),
++      no_echo_since_ms_(0),
++      obst_(ObstacleState::Clear),
++      left_out_(0),
++      right_out_(0) {}
+ 
+ uint16_t Controller::flags() const {
+   uint16_t f = 0;
+   if (watchdog_) f |= proto::status_flag::kWatchdog;
+   if (gyro_cal_) f |= proto::status_flag::kGyroCal;
++  if (obst_ == ObstacleState::Slow) f |= proto::status_flag::kObstSlow;
++  if (obst_ == ObstacleState::Stop) f |= proto::status_flag::kObstStop;
++  if (range_fault_) f |= proto::status_flag::kRangeFault;
+   return f;
+ }
+ 
+@@ -103,9 +114,32 @@ void Controller::step(uint32_t now_ms, TxBatch& out) {
+   }
+   if (gyro_cal_ && reached(now_ms, gyro_cal_end_ms_)) gyro_cal_ = false;
+ 
+-  // The speeds the wheels would really turn at: zero while the watchdog holds.
+-  const int16_t left = watchdog_ ? 0 : left_cmd_;
+-  const int16_t right = watchdog_ ? 0 : right_cmd_;
++  // Sensors silent: no new ranges for range_stale_ms. The last reading is trusted until then;
++  // after that the robot cannot see, so forward motion is blocked and RANGE_FAULT is set.
++  // The fault is live, not latched: it clears by itself when new ranges arrive.
++  range_fault_ = c_.range_stale_ms != 0 && static_cast<uint32_t>(now_ms - last_range_ms_) >= c_.range_stale_ms;
++
++  if (range_fault_) {
++    no_echo_active_ = false;  // the no-echo wait starts over once readings come back
++  } else {
++    // How long has the front been reporting "no echo" in a row?
++    if (ranges_.front_mm != kRangeInvalid) {
++      no_echo_active_ = false;
++    } else if (!no_echo_active_) {
++      no_echo_active_ = true;
++      no_echo_since_ms_ = now_ms;
++    }
++    const uint32_t no_echo_ms = no_echo_active_ ? static_cast<uint32_t>(now_ms - no_echo_since_ms_) : 0;
++    obst_ = classify_obstacle(ranges_.front_mm, obst_, c_.obstacle, no_echo_ms);
++  }
++
++  // The speeds the wheels would really turn at: zero while the watchdog holds, then
++  // limited by the obstacle rule (only forward motion is limited, see obstacle.h).
++  int16_t left = watchdog_ ? 0 : left_cmd_;
++  int16_t right = watchdog_ ? 0 : right_cmd_;
++  limit_forward(range_fault_ ? ObstacleState::Stop : obst_, c_.obstacle, left, right);
++  left_out_ = left;
++  right_out_ = right;
+ 
+   // FAKE motion: integrate speed into ticks. Replaced by real encoder counts later.
+   const double dt_s = dt_ms / 1000.0;
+@@ -128,9 +162,10 @@ void Controller::step(uint32_t now_ms, TxBatch& out) {
+     if (gyro < -32768.0) gyro = -32768.0;
+     m.gyro_z_cdps = static_cast<int16_t>(lround(gyro));
+ 
+-    m.range_front_mm = c_.fake_range_mm;
+-    m.range_left_mm = c_.fake_range_mm;
+-    m.range_right_mm = c_.fake_range_mm;
++    // Silent sensors: do not pass the old distances on as if they were current.
++    m.range_front_mm = range_fault_ ? kRangeInvalid : ranges_.front_mm;
++    m.range_left_mm = range_fault_ ? kRangeInvalid : ranges_.left_mm;
++    m.range_right_mm = range_fault_ ? kRangeInvalid : ranges_.right_mm;
+     out.add(m);
+ 
+     next_sensor_ms_ += c_.sensor_period_ms;
+diff --git a/Firmware/IsoCare/lib/controller/controller.h b/Firmware/IsoCare/lib/controller/controller.h
+index e1d3242..5c62176 100644
+--- a/Firmware/IsoCare/lib/controller/controller.h
++++ b/Firmware/IsoCare/lib/controller/controller.h
+@@ -3,8 +3,10 @@
+ // What it does today:
+ //   * keeps the latest wheel command and enforces the drive watchdog
+ //   * answers SYSTEM_CMD (with the ACK status that depends on its state)
+-//   * produces FAKE sensor data: ticks integrated from the commanded speed, a gyro
+-//     rate derived from the wheel difference, and a fixed "clear" range
++//   * produces FAKE sensor data: ticks integrated from the commanded speed and a gyro
++//     rate derived from the wheel difference
++//   * reports the REAL ultrasonic ranges handed over by the sensors task, and applies the
++//     obstacle rule (slow / stop forward motion) to the wheel speeds
+ //   * decides WHEN to emit SENSOR_DATA (50 Hz) and STATUS (on change + 2 Hz)
+ //
+ // As real drivers arrive, the fake parts are replaced one at a time. The watchdog,
+@@ -19,6 +21,7 @@
+ #include "dispatcher.h"
+ #include "frame.h"
+ #include "message.h"
++#include "obstacle.h"
+ 
+ namespace ctl {
+ 
+@@ -54,7 +57,9 @@ struct ControllerConfig {
+   uint32_t gyro_cal_ms;       // how long a gyro recalibration takes
+   float ticks_per_mm;         // fake encoder scale
+   float wheelbase_mm;         // for the fake gyro rate
+-  uint16_t fake_range_mm;     // what all three fake ultrasonics report
++  uint16_t fake_range_mm;     // what the ranges read until the first real set arrives
++  ObstacleConfig obstacle;    // slow / stop distances, hysteresis, slowed speed, no-echo hold
++  uint32_t range_stale_ms;    // no new ranges for this long = sensors silent: stop + RANGE_FAULT (0 = check off)
+ };
+ 
+ class Controller {
+@@ -67,6 +72,13 @@ class Controller {
+   // Run one control cycle (called every ~10 ms). May add SENSOR_DATA and/or STATUS to `out`.
+   void step(uint32_t now_ms, TxBatch& out);
+ 
++  // Store the latest ultrasonic distances (the control task calls this when the sensors
++  // task has handed over a new set). The controller keeps them until the next set.
++  void set_ranges(const Ranges& r, uint32_t now_ms) {
++    ranges_ = r;
++    last_range_ms_ = now_ms;
++  }
++
+   // True after a SoftReset was acknowledged: the glue code should reboot the chip.
+   bool reboot_requested() const { return reboot_; }
+ 
+@@ -74,6 +86,14 @@ class Controller {
+   int16_t left_cmd_mmps() const { return left_cmd_; }
+   int16_t right_cmd_mmps() const { return right_cmd_; }
+ 
++  // The wheel speeds the motors should really run at after the watchdog and the obstacle rule.
++  // This is what the motor driver will follow (the *_cmd_mmps above are only what was asked).
++  int16_t left_out_mmps() const { return left_out_; }
++  int16_t right_out_mmps() const { return right_out_; }
++  ObstacleState obstacle() const { return obst_; }
++  // True while the sensors task has been silent for too long (forward motion is blocked).
++  bool range_fault() const { return range_fault_; }
++
+  private:
+   void apply_system(proto::SystemCommand cmd, uint32_t now_ms, TxBatch& out);
+ 
+@@ -92,6 +112,14 @@ class Controller {
+   bool gyro_cal_;
+   uint32_t gyro_cal_end_ms_;
+   bool reboot_;
++  Ranges ranges_;
++  uint32_t last_range_ms_;      // when the last set of ranges arrived (or boot)
++  bool range_fault_;            // the sensors task has been silent for range_stale_ms
++  bool no_echo_active_;         // the front has been reporting no echo since no_echo_since_ms_
++  uint32_t no_echo_since_ms_;
++  ObstacleState obst_;
++  int16_t left_out_;
++  int16_t right_out_;
+ };
+ 
+ }  // namespace ctl
+diff --git a/Firmware/IsoCare/lib/controller/obstacle.cpp b/Firmware/IsoCare/lib/controller/obstacle.cpp
+new file mode 100644
+index 0000000..4f71fc7
+--- /dev/null
++++ b/Firmware/IsoCare/lib/controller/obstacle.cpp
+@@ -0,0 +1,48 @@
++#include "obstacle.h"
++
++namespace ctl {
++
++uint16_t echo_us_to_mm(uint32_t echo_us, uint32_t timeout_us) {
++  if (echo_us == 0 || echo_us > timeout_us) return kRangeInvalid;
++  // mm = us * 343 m/s / 2, rounded: 343 m/s is 0.343 mm per microsecond.
++  const uint32_t mm = (echo_us * 343u + 1000u) / 2000u;
++  return mm >= kRangeInvalid ? kRangeInvalid : static_cast<uint16_t>(mm);
++}
++
++ObstacleState classify_obstacle(uint16_t front_mm, ObstacleState prev, const ObstacleConfig& cfg,
++                                uint32_t no_echo_ms) {
++  if (front_mm == kRangeInvalid) {
++    // No echo = clear (decided Dec 18), but only after it has lasted: a single dropout must
++    // not release a Stop in front of a wall the sensor happens to miss.
++    if (prev != ObstacleState::Clear && no_echo_ms < cfg.no_echo_release_ms) return prev;
++    return ObstacleState::Clear;
++  }
++
++  const uint32_t stop_limit = static_cast<uint32_t>(cfg.stop_mm) + (prev == ObstacleState::Stop ? cfg.hyst_mm : 0u);
++  const uint32_t slow_limit =
++      static_cast<uint32_t>(cfg.slow_mm) + (prev != ObstacleState::Clear ? cfg.hyst_mm : 0u);
++
++  if (front_mm < stop_limit) return ObstacleState::Stop;
++  if (front_mm < slow_limit) return ObstacleState::Slow;
++  return ObstacleState::Clear;
++}
++
++void limit_forward(ObstacleState state, const ObstacleConfig& cfg, int16_t& left_mmps, int16_t& right_mmps) {
++  // sum = 2 x forward speed, diff = 2 x turning speed (positive = counter-clockwise).
++  const int32_t sum = static_cast<int32_t>(left_mmps) + right_mmps;
++  const int32_t diff = static_cast<int32_t>(right_mmps) - left_mmps;
++
++  int32_t new_sum = sum;
++  if (state == ObstacleState::Stop) {
++    if (new_sum > 0) new_sum = 0;
++  } else if (state == ObstacleState::Slow) {
++    const int32_t max_sum = 2 * static_cast<int32_t>(cfg.slow_fwd_mmps);
++    if (new_sum > max_sum) new_sum = max_sum;
++  }
++  if (new_sum == sum) return;  // nothing to limit: leave the speeds exactly as commanded
++
++  left_mmps = static_cast<int16_t>((new_sum - diff) / 2);
++  right_mmps = static_cast<int16_t>((new_sum + diff) / 2);
++}
++
++}  // namespace ctl
+diff --git a/Firmware/IsoCare/lib/controller/obstacle.h b/Firmware/IsoCare/lib/controller/obstacle.h
+new file mode 100644
+index 0000000..7d16a8e
+--- /dev/null
++++ b/Firmware/IsoCare/lib/controller/obstacle.h
+@@ -0,0 +1,53 @@
++// obstacle.h - ultrasonic range math and the obstacle rule from protocol.md section 7.
++//
++// Pure logic, no Arduino headers, so it runs in the native unit tests.
++//
++// The rule (only the FRONT sensor counts for now):
++//   within the slow distance  (40 cm): forward speed is limited to a fixed value
++//   within the stop distance  (15 cm): forward motion is blocked
++// Turning on the spot and reversing are never limited, so the robot can always turn away.
++// "No echo" (0xFFFF) means open space, so it counts as CLEAR, but not at once: a sensor also
++// drops echoes on angled or soft surfaces. While the state is Slow or Stop, the front sensor
++// must report no echo continuously for `no_echo_release_ms` before the state is released.
++// Any valid reading ends that wait and is judged on its own.
++#pragma once
++#include <stdint.h>
++
++namespace ctl {
++
++constexpr uint16_t kRangeInvalid = 0xFFFF;  // no echo / no valid reading (protocol.md)
++
++// The latest distance from each ultrasonic. Plain data: it travels through a FreeRTOS queue.
++struct Ranges {
++  uint16_t front_mm;
++  uint16_t left_mm;
++  uint16_t right_mm;
++};
++
++enum class ObstacleState : uint8_t { Clear = 0, Slow = 1, Stop = 2 };
++
++struct ObstacleConfig {
++  uint16_t slow_mm;       // closer than this: Slow
++  uint16_t stop_mm;       // closer than this: Stop
++  uint16_t hyst_mm;       // to LEAVE a state the range must grow this much past its threshold
++  int16_t slow_fwd_mmps;  // forward speed limit while Slow
++  uint32_t no_echo_release_ms;  // continuous no-echo time before Slow / Stop is released (0 = at once)
++};
++
++// Echo pulse width (microseconds) to distance in millimetres. Returns kRangeInvalid for no
++// echo (0) or an echo later than `timeout_us`. Sound: 343 m/s, and the pulse is there and back.
++uint16_t echo_us_to_mm(uint32_t echo_us, uint32_t timeout_us);
++
++// The obstacle state for one front reading. `prev` provides the hysteresis: once Slow or
++// Stop, the reading must rise `hyst_mm` past the threshold before the state relaxes, so a
++// reading hovering at the boundary does not flicker the flags.
++// `no_echo_ms` is how long the front has reported no echo in a row (0 if it has a reading).
++ObstacleState classify_obstacle(uint16_t front_mm, ObstacleState prev, const ObstacleConfig& cfg,
++                                uint32_t no_echo_ms);
++
++// Limit a pair of wheel speeds (mm/s, positive = forward) for the obstacle state.
++// The speeds are split into a forward part (average) and a turning part (difference); only the
++// forward part is limited, the turning part is kept. Reverse is never touched.
++void limit_forward(ObstacleState state, const ObstacleConfig& cfg, int16_t& left_mmps, int16_t& right_mmps);
++
++}  // namespace ctl
+diff --git a/Firmware/IsoCare/src/main.cpp b/Firmware/IsoCare/src/main.cpp
+index d910b58..e8d71fb 100644
+--- a/Firmware/IsoCare/src/main.cpp
++++ b/Firmware/IsoCare/src/main.cpp
+@@ -3,14 +3,15 @@
+ // Speaks the real protocol but sends FAKE sensor data, so the ROS bridge can be pointed at
+ // this board instead of fake_esp32.py. Real drivers replace the fake parts one at a time.
+ //
+-// Two tasks, both pinned to core 1 (WiFi lives on core 0):
++// Three tasks, all pinned to core 1 (WiFi lives on core 0):
+ //   control (priority 3, fixed 100 Hz)  owns the Controller: watchdog, commands, data
+ //   comms   (priority 2, about 500 Hz)  owns the link: reads bytes, parses, writes frames
+-// A third "sensors" task joins when the first real slow sensor driver is added.
++//   sensors (priority 1, about 1 kHz)   owns the sensor drivers (ultrasonics for now)
+ //
+-// Data between them moves ONLY through two queues:
+-//   g_cmd_q  comms   -> control   ctl::Event    (a drive or system command, or "link lost")
+-//   g_tx_q   anything -> comms    ctl::TxFrame  (a finished wire frame to send)
++// Data between them moves ONLY through three queues:
++//   g_cmd_q    comms   -> control   ctl::Event    (a drive or system command, or "link lost")
++//   g_tx_q     anything -> comms    ctl::TxFrame  (a finished wire frame to send)
++//   g_range_q  sensors -> control   ctl::Ranges   (length 1: only the LATEST ranges are kept)
+ #include <Arduino.h>
+ #include <freertos/FreeRTOS.h>
+ #include <freertos/queue.h>
+@@ -25,15 +26,18 @@
+ #include "link.h"
+ #include "message.h"
+ #include "pins.h"
++#include "ultrasonic.h"
+ 
+ // Queues copy items byte for byte, so the item types must be plain data.
+ static_assert(std::is_trivially_copyable<ctl::Event>::value, "Event must be copyable through a queue");
+ static_assert(std::is_trivially_copyable<ctl::TxFrame>::value, "TxFrame must be copyable through a queue");
++static_assert(std::is_trivially_copyable<ctl::Ranges>::value, "Ranges must be copyable through a queue");
+ 
+ namespace {
+ 
+ QueueHandle_t g_cmd_q = nullptr;
+ QueueHandle_t g_tx_q = nullptr;
++QueueHandle_t g_range_q = nullptr;
+ 
+ ctl::ControllerConfig make_controller_config() {
+   ctl::ControllerConfig c{};
+@@ -44,7 +48,10 @@ ctl::ControllerConfig make_controller_config() {
+   c.gyro_cal_ms = cfg::GYRO_CAL_MS;
+   c.ticks_per_mm = cfg::ENC_COUNTS_PER_WHEEL_REV / (3.14159265f * cfg::WHEEL_DIAMETER_MM);
+   c.wheelbase_mm = cfg::WHEELBASE_MM;
+-  c.fake_range_mm = cfg::FAKE_RANGE_MM;
++  c.fake_range_mm = cfg::RANGE_INVALID_MM;   // until the first real reading: "no echo" (= clear)
++  c.obstacle = {cfg::OBST_SLOW_MM, cfg::OBST_STOP_MM, cfg::OBST_HYST_MM, cfg::SLOW_FORWARD_MMPS,
++                cfg::OBST_NO_ECHO_RELEASE_MS};
++  c.range_stale_ms = cfg::RANGE_STALE_MS;
+   return c;
+ }
+ 
+@@ -76,6 +83,10 @@ void control_task(void*) {
+       queue_batch(out);
+     }
+ 
++    // 1b. The newest ultrasonic ranges, if the sensors task has published a new set.
++    ctl::Ranges ranges;
++    if (xQueueReceive(g_range_q, &ranges, 0) == pdTRUE) controller.set_ranges(ranges, now);
++
+     // 2. One control cycle.
+     ctl::TxBatch out;
+     controller.step(now, out);
+@@ -100,6 +111,19 @@ void control_task(void*) {
+   }
+ }
+ 
++// ---------------------------------------------------------------------------
++// sensors task: owns the sensor drivers
++// ---------------------------------------------------------------------------
++void sensors_task(void*) {
++  ultra::begin();   // here, so the echo interrupts are attached from this task
++  ctl::Ranges ranges;
++  for (;;) {
++    // A finished echo (or a timeout) replaces whatever ranges were waiting in the queue.
++    if (ultra::poll(micros(), ranges)) xQueueOverwrite(g_range_q, &ranges);
++    vTaskDelay(pdMS_TO_TICKS(1));
++  }
++}
++
+ // ---------------------------------------------------------------------------
+ // comms task: owns the link
+ // ---------------------------------------------------------------------------
+@@ -192,10 +216,12 @@ void setup() {
+ 
+   g_cmd_q = xQueueCreate(cfg::CMD_QUEUE_LEN, sizeof(ctl::Event));
+   g_tx_q = xQueueCreate(cfg::TX_QUEUE_LEN, sizeof(ctl::TxFrame));
++  g_range_q = xQueueCreate(cfg::RANGE_QUEUE_LEN, sizeof(ctl::Ranges));
+ 
+   xTaskCreatePinnedToCore(control_task, "control", cfg::TASK_STACK_BYTES, nullptr, cfg::PRIO_CONTROL,
+                           nullptr, 1);
+   xTaskCreatePinnedToCore(comms_task, "comms", cfg::TASK_STACK_BYTES, nullptr, cfg::PRIO_COMMS, nullptr, 1);
++  xTaskCreatePinnedToCore(sensors_task, "sensors", cfg::TASK_STACK_BYTES, nullptr, cfg::PRIO_SENSORS, nullptr, 1);
+ }
+ 
+ // The Arduino loop task has nothing to do; the two tasks above run everything.
+diff --git a/Firmware/IsoCare/src/ultrasonic.cpp b/Firmware/IsoCare/src/ultrasonic.cpp
+new file mode 100644
+index 0000000..a424730
+--- /dev/null
++++ b/Firmware/IsoCare/src/ultrasonic.cpp
+@@ -0,0 +1,116 @@
++#include "ultrasonic.h"
++
++#include <Arduino.h>
++#include <driver/gpio.h>
++#include <esp_timer.h>
++
++#include "config.h"
++#include "pins.h"
++
++namespace ultra {
++namespace {
++
++constexpr uint8_t kCount = 3;  // order everywhere: front, left, right
++constexpr uint8_t kTrigPin[kCount] = {pins::TRIG_F, pins::TRIG_L, pins::TRIG_R};
++constexpr uint8_t kEchoPin[kCount] = {pins::ECHO_F, pins::ECHO_L, pins::ECHO_R};
++constexpr uint32_t kSlotUs = cfg::ULTRASONIC_SLOT_MS * 1000u;
++
++// Written by the echo interrupt, read by poll(). Every access outside the interrupt is
++// inside the critical section, so poll() never sees a half-updated capture.
++struct Capture {
++  uint8_t echo_pin;
++  volatile int64_t rise_us;  // when the echo went high
++  volatile uint32_t width_us;  // how long it stayed high
++  volatile bool high;        // we have seen the rising edge
++  volatile bool done;        // a complete pulse is waiting in width_us
++};
++
++Capture g_cap[kCount];
++portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
++
++ctl::Ranges g_latest = {ctl::kRangeInvalid, ctl::kRangeInvalid, ctl::kRangeInvalid};
++uint8_t g_current = kCount - 1;  // the first slot starts with sensor 0
++bool g_waiting = false;          // a trigger was sent and the answer is not in yet
++uint32_t g_slot_start_us = 0;
++uint32_t g_trigger_us = 0;
++
++void IRAM_ATTR on_echo_edge(void* arg) {
++  Capture* c = static_cast<Capture*>(arg);
++  const int64_t now = esp_timer_get_time();
++  portENTER_CRITICAL_ISR(&g_mux);
++  if (gpio_get_level(static_cast<gpio_num_t>(c->echo_pin)) != 0) {
++    c->rise_us = now;
++    c->high = true;
++  } else if (c->high) {
++    c->width_us = static_cast<uint32_t>(now - c->rise_us);
++    c->high = false;
++    c->done = true;
++  }
++  portEXIT_CRITICAL_ISR(&g_mux);
++}
++
++void set_latest(uint8_t index, uint16_t mm) {
++  if (index == 0) g_latest.front_mm = mm;
++  else if (index == 1) g_latest.left_mm = mm;
++  else g_latest.right_mm = mm;
++}
++
++}  // namespace
++
++void begin() {
++  for (uint8_t i = 0; i < kCount; ++i) {
++    pinMode(kTrigPin[i], OUTPUT);
++    digitalWrite(kTrigPin[i], LOW);
++    pinMode(kEchoPin[i], INPUT);
++    g_cap[i].echo_pin = kEchoPin[i];
++    g_cap[i].rise_us = 0;
++    g_cap[i].width_us = 0;
++    g_cap[i].high = false;
++    g_cap[i].done = false;
++    attachInterruptArg(kEchoPin[i], on_echo_edge, &g_cap[i], CHANGE);
++  }
++  g_slot_start_us = micros() - kSlotUs;  // the first slot is due right away
++}
++
++bool poll(uint32_t now_us, ctl::Ranges& out) {
++  if (!g_waiting) {
++    if (static_cast<uint32_t>(now_us - g_slot_start_us) < kSlotUs) return false;
++
++    // Start the next sensor's slot: forget any old capture, then send the trigger pulse.
++    g_current = static_cast<uint8_t>((g_current + 1) % kCount);
++    g_slot_start_us = now_us;
++    portENTER_CRITICAL(&g_mux);
++    g_cap[g_current].high = false;
++    g_cap[g_current].done = false;
++    portEXIT_CRITICAL(&g_mux);
++    digitalWrite(kTrigPin[g_current], HIGH);
++    delayMicroseconds(cfg::ULTRASONIC_TRIGGER_US);   // the only short wait in this file
++    digitalWrite(kTrigPin[g_current], LOW);
++    g_trigger_us = micros();
++    g_waiting = true;
++    return false;
++  }
++
++  bool done = false;
++  uint32_t width_us = 0;
++  portENTER_CRITICAL(&g_mux);
++  if (g_cap[g_current].done) {
++    done = true;
++    width_us = g_cap[g_current].width_us;
++    g_cap[g_current].done = false;
++  }
++  portEXIT_CRITICAL(&g_mux);
++
++  if (done) {
++    set_latest(g_current, ctl::echo_us_to_mm(width_us, cfg::ECHO_TIMEOUT_US));
++  } else if (static_cast<uint32_t>(now_us - g_trigger_us) >= cfg::ECHO_TIMEOUT_US) {
++    set_latest(g_current, ctl::kRangeInvalid);   // nothing heard in time: no echo
++  } else {
++    return false;
++  }
++  g_waiting = false;
++  out = g_latest;
++  return true;
++}
++
++}  // namespace ultra
+diff --git a/Firmware/IsoCare/src/ultrasonic.h b/Firmware/IsoCare/src/ultrasonic.h
+new file mode 100644
+index 0000000..8958393
+--- /dev/null
++++ b/Firmware/IsoCare/src/ultrasonic.h
+@@ -0,0 +1,26 @@
++// ultrasonic.h - three HC-SR04 sensors, measured one at a time without ever blocking.
++//
++// How it works:
++//   * Every ULTRASONIC_SLOT_MS one sensor gets a 10 us trigger pulse (front, left, right, ...).
++//     One at a time, so one sensor never hears another one's ping.
++//   * The echo pin has an interrupt on both edges. The interrupt only stores the time of the
++//     rising edge and works out the pulse width on the falling edge; nothing else.
++//   * poll() is called every millisecond or so by the sensors task. It starts the next slot
++//     when it is due and picks up the finished echo (or notices the timeout).
++//
++// The distances are in millimetres; ctl::kRangeInvalid (0xFFFF) means "no echo".
++#pragma once
++#include <stdint.h>
++
++#include "obstacle.h"
++
++namespace ultra {
++
++// Set up the pins and attach the echo interrupts. Call it from the task that will call poll().
++void begin();
++
++// Call often (about every millisecond). Returns true when one sensor has just finished
++// (an echo arrived or it timed out); `out` then holds the newest distance of all three.
++bool poll(uint32_t now_us, ctl::Ranges& out);
++
++}  // namespace ultra
+diff --git a/Firmware/IsoCare/test/test_control/test_control.cpp b/Firmware/IsoCare/test/test_control/test_control.cpp
+index 38c5b2f..3d99800 100644
+--- a/Firmware/IsoCare/test/test_control/test_control.cpp
++++ b/Firmware/IsoCare/test/test_control/test_control.cpp
+@@ -34,6 +34,7 @@ static ControllerConfig test_config() {
+   c.ticks_per_mm = 10.0f;
+   c.wheelbase_mm = 200.0f;
+   c.fake_range_mm = 1500;
++  c.obstacle = ObstacleConfig{400, 150, 30, 100, 0};   // no-echo hold off by default; see real_config()
+   return c;
+ }
+ 
+@@ -64,7 +65,7 @@ struct Harness {
+   proto::Status last_status{};
+   proto::Ack last_ack{};
+ 
+-  explicit Harness(uint32_t boot) : ctl(test_config(), boot), now(boot) {}
++  explicit Harness(uint32_t boot, const ControllerConfig& c = test_config()) : ctl(c, boot), now(boot) {}
+ 
+   void consume(const TxBatch& b) {
+     for (size_t i = 0; i < b.count; ++i) {
+@@ -109,8 +110,25 @@ struct Harness {
+       now += 10;
+     }
+   }
++  // Like run(), and the sensors task also hands over `ranges` every 50 ms (the real one does it every ~15 ms).
++  void run_with_ranges(uint32_t ms, const Ranges& ranges, bool heartbeat = false, int16_t l = 0, int16_t r = 0) {
++    for (uint32_t t = 0; t < ms; t += 10) {
++      if (t % 50 == 0) ctl.set_ranges(ranges, now);
++      if (heartbeat && t % 50 == 0) send(drive(l, r));
++      step();
++      now += 10;
++    }
++  }
+ };
+ 
++// The real timing: no-echo hold 3 s, silent sensors 2 s.
++static ControllerConfig real_config() {
++  ControllerConfig c = test_config();
++  c.obstacle.no_echo_release_ms = 3000;
++  c.range_stale_ms = 2000;
++  return c;
++}
++
+ // --------------------------------------------------------------- dispatcher
+ 
+ void test_dispatch_valid_drive_gives_event_and_no_ack() {
+@@ -357,6 +375,183 @@ void test_events_with_kind_none_do_nothing() {
+   TEST_ASSERT_EQUAL_INT(0, h.ack_count);
+ }
+ 
++// ----------------------------------------------------------- obstacle rule
++
++static Ranges front_at(uint16_t mm) { return Ranges{mm, 1500, 1500}; }
++
++void test_real_ranges_replace_the_initial_ones() {
++  Harness h(0);
++  h.ctl.set_ranges(Ranges{300, 700, kRangeInvalid}, h.now);
++  h.step();
++  TEST_ASSERT_EQUAL_UINT16(300, h.last_sensor.range_front_mm);
++  TEST_ASSERT_EQUAL_UINT16(700, h.last_sensor.range_left_mm);
++  TEST_ASSERT_EQUAL_UINT16(kRangeInvalid, h.last_sensor.range_right_mm);
++}
++
++void test_slow_zone_limits_forward_speed_and_sets_the_flag() {
++  Harness h(0);
++  h.ctl.set_ranges(front_at(300), h.now);
++  h.run(1000, true, 200, 200);
++  TEST_ASSERT_BITS_HIGH(sf::kObstSlow, h.last_status.flags);
++  TEST_ASSERT_BITS_LOW(sf::kObstStop, h.last_status.flags);
++  TEST_ASSERT_EQUAL_INT16(100, h.ctl.left_out_mmps());
++  TEST_ASSERT_EQUAL_INT16(100, h.ctl.right_out_mmps());
++  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_cmd_mmps());                 // what was asked is untouched
++  TEST_ASSERT_INT_WITHIN(20, 1000, h.last_sensor.left_ticks);          // 100 mm/s x 10 ticks/mm x 1 s, not 2000
++}
++
++void test_stop_zone_blocks_forward_and_sets_the_flag_at_once() {
++  Harness h(0);
++  h.step();
++  const int before = h.status_count;
++  h.ctl.set_ranges(front_at(100), h.now);
++  h.now += 10;
++  h.step();
++  TEST_ASSERT_EQUAL_INT(before + 1, h.status_count);                   // STATUS goes out on the change
++  TEST_ASSERT_BITS_HIGH(sf::kObstStop, h.last_status.flags);
++
++  h.run(500, true, 200, 200);
++  TEST_ASSERT_EQUAL_INT16(0, h.ctl.left_out_mmps());
++  TEST_ASSERT_EQUAL_INT16(0, h.ctl.right_out_mmps());
++  TEST_ASSERT_EQUAL_INT32(0, h.last_sensor.left_ticks);
++  TEST_ASSERT_EQUAL_INT32(0, h.last_sensor.right_ticks);
++}
++
++void test_stop_zone_still_allows_reverse_and_turning_on_the_spot() {
++  Harness h(0);
++  h.ctl.set_ranges(front_at(100), h.now);
++  h.run(500, true, -200, -200);                                        // reverse
++  TEST_ASSERT_TRUE(h.last_sensor.left_ticks < -900);
++  Harness t(0);
++  t.ctl.set_ranges(front_at(100), t.now);
++  t.run(500, true, -100, 100);                                         // spin on the spot
++  TEST_ASSERT_TRUE(t.last_sensor.gyro_z_cdps > 0);
++  TEST_ASSERT_EQUAL_INT16(-100, t.ctl.left_out_mmps());
++  TEST_ASSERT_EQUAL_INT16(100, t.ctl.right_out_mmps());
++}
++
++void test_a_stop_survives_a_no_echo_dropout_and_is_released_after_3_seconds() {
++  Harness h(0, real_config());
++  h.run_with_ranges(200, front_at(100), true, 200, 200);
++  TEST_ASSERT_BITS_HIGH(sf::kObstStop, h.last_status.flags);
++
++  const Ranges none{kRangeInvalid, 1500, 1500};
++  h.run_with_ranges(2900, none, true, 200, 200);                       // 2.9 s of no echo: still held
++  TEST_ASSERT_BITS_HIGH(sf::kObstStop, h.last_status.flags);
++  TEST_ASSERT_EQUAL_INT16(0, h.ctl.left_out_mmps());
++  TEST_ASSERT_BITS_LOW(sf::kRangeFault, h.last_status.flags);          // the sensors are alive, just hearing nothing
++
++  h.run_with_ranges(200, none, true, 200, 200);                        // past 3 s: released
++  TEST_ASSERT_BITS_LOW(sf::kObstStop | sf::kObstSlow, h.last_status.flags);
++  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_out_mmps());
++  TEST_ASSERT_EQUAL_INT16(200, h.ctl.right_out_mmps());
++}
++
++void test_a_real_reading_in_the_middle_restarts_the_no_echo_wait() {
++  Harness h(0, real_config());
++  h.run_with_ranges(200, front_at(100), true, 200, 200);
++  const Ranges none{kRangeInvalid, 1500, 1500};
++  h.run_with_ranges(2000, none, true, 200, 200);
++  h.run_with_ranges(50, front_at(100), true, 200, 200);                // the wall is seen again
++  h.run_with_ranges(2900, none, true, 200, 200);                       // a fresh 2.9 s of no echo
++  TEST_ASSERT_BITS_HIGH(sf::kObstStop, h.last_status.flags);
++  h.run_with_ranges(200, none, true, 200, 200);
++  TEST_ASSERT_BITS_LOW(sf::kObstStop, h.last_status.flags);
++}
++
++void test_no_echo_while_clear_changes_nothing() {
++  Harness h(0, real_config());
++  h.run_with_ranges(500, Ranges{kRangeInvalid, kRangeInvalid, kRangeInvalid}, true, 200, 200);
++  TEST_ASSERT_BITS_LOW(sf::kObstStop | sf::kObstSlow | sf::kRangeFault, h.last_status.flags);
++  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_out_mmps());
++}
++
++// ------------------------------------------------- silent sensors task
++
++void test_silent_sensors_keep_the_last_reading_for_2_seconds() {
++  Harness h(0, real_config());
++  h.run_with_ranges(100, front_at(1500), true, 200, 200);              // one last set of ranges at t = 0
++  h.run(1800, true, 200, 200);                                         // then silence, up to 1.9 s
++  TEST_ASSERT_BITS_LOW(sf::kRangeFault, h.last_status.flags);
++  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_out_mmps());                 // still driving on the last reading
++  TEST_ASSERT_EQUAL_UINT16(1500, h.last_sensor.range_front_mm);
++  TEST_ASSERT_FALSE(h.ctl.range_fault());
++}
++
++void test_silent_sensors_for_2_seconds_block_forward_and_flag_the_fault() {
++  Harness h(0, real_config());
++  h.run_with_ranges(100, front_at(1500), true, 200, 200);
++  const int before = h.status_count;
++  h.run(2000, true, 200, 200);                                         // silence reaches 2 s
++  TEST_ASSERT_TRUE(h.ctl.range_fault());
++  TEST_ASSERT_BITS_HIGH(sf::kRangeFault, h.last_status.flags);
++  TEST_ASSERT_TRUE(h.status_count > before);
++  TEST_ASSERT_EQUAL_INT16(0, h.ctl.left_out_mmps());                   // forward blocked
++  TEST_ASSERT_EQUAL_INT16(0, h.ctl.right_out_mmps());
++  TEST_ASSERT_EQUAL_UINT16(kRangeInvalid, h.last_sensor.range_front_mm);   // old distances are not passed on as current
++  TEST_ASSERT_EQUAL_UINT16(kRangeInvalid, h.last_sensor.range_left_mm);
++}
++
++void test_silent_sensors_still_allow_reverse_and_turning() {
++  Harness h(0, real_config());
++  h.run(2100, true, -200, -200);
++  TEST_ASSERT_TRUE(h.ctl.range_fault());
++  TEST_ASSERT_EQUAL_INT16(-200, h.ctl.left_out_mmps());
++  Harness t(0, real_config());
++  t.run(2100, true, -100, 100);
++  TEST_ASSERT_EQUAL_INT16(-100, t.ctl.left_out_mmps());
++  TEST_ASSERT_EQUAL_INT16(100, t.ctl.right_out_mmps());
++}
++
++void test_sensors_that_never_start_fault_2_seconds_after_boot() {
++  Harness h(0, real_config());
++  h.run(1900, true, 200, 200);
++  TEST_ASSERT_FALSE(h.ctl.range_fault());
++  h.run(200, true, 200, 200);
++  TEST_ASSERT_TRUE(h.ctl.range_fault());
++}
++
++void test_the_fault_clears_when_ranges_come_back() {
++  Harness h(0, real_config());
++  h.run(2100, true, 200, 200);
++  TEST_ASSERT_TRUE(h.ctl.range_fault());
++  h.run_with_ranges(100, front_at(1500), true, 200, 200);
++  TEST_ASSERT_FALSE(h.ctl.range_fault());
++  TEST_ASSERT_BITS_LOW(sf::kRangeFault, h.last_status.flags);
++  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_out_mmps());
++  TEST_ASSERT_EQUAL_UINT16(1500, h.last_sensor.range_front_mm);
++}
++
++void test_no_echo_wait_restarts_after_a_sensor_fault() {
++  Harness h(0, real_config());
++  h.run_with_ranges(200, front_at(100), true, 200, 200);               // Stop
++  h.run(2100, true, 200, 200);                                         // sensors go silent: fault, Stop frozen
++  TEST_ASSERT_TRUE(h.ctl.range_fault());
++  const Ranges none{kRangeInvalid, 1500, 1500};
++  h.run_with_ranges(100, none, true, 200, 200);                        // they come back, hearing nothing
++  TEST_ASSERT_FALSE(h.ctl.range_fault());
++  TEST_ASSERT_BITS_HIGH(sf::kObstStop, h.last_status.flags);           // the 3 s wait starts now, not earlier
++  h.run_with_ranges(3000, none, true, 200, 200);
++  TEST_ASSERT_BITS_LOW(sf::kObstStop, h.last_status.flags);
++}
++
++void test_side_ranges_do_not_limit_the_robot_yet() {
++  Harness h(0);
++  h.ctl.set_ranges(Ranges{1500, 50, 50}, h.now);
++  h.run(200, true, 200, 200);
++  TEST_ASSERT_BITS_LOW(sf::kObstStop | sf::kObstSlow, h.last_status.flags);
++  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_out_mmps());
++}
++
++void test_watchdog_still_stops_motors_in_the_clear() {
++  Harness h(0);
++  h.ctl.set_ranges(front_at(1500), h.now);
++  h.run(100, true, 200, 200);
++  h.run(700, false);                                                   // heartbeat stops
++  TEST_ASSERT_EQUAL_INT16(0, h.ctl.left_out_mmps());
++  TEST_ASSERT_BITS_HIGH(sf::kWatchdog, h.last_status.flags);
++}
++
+ int main(int, char**) {
+   UNITY_BEGIN();
+   RUN_TEST(test_dispatch_valid_drive_gives_event_and_no_ack);
+@@ -381,5 +576,20 @@ int main(int, char**) {
+   RUN_TEST(test_gyro_recalibration_flow);
+   RUN_TEST(test_clear_fault_and_soft_reset);
+   RUN_TEST(test_events_with_kind_none_do_nothing);
++  RUN_TEST(test_real_ranges_replace_the_initial_ones);
++  RUN_TEST(test_slow_zone_limits_forward_speed_and_sets_the_flag);
++  RUN_TEST(test_stop_zone_blocks_forward_and_sets_the_flag_at_once);
++  RUN_TEST(test_stop_zone_still_allows_reverse_and_turning_on_the_spot);
++  RUN_TEST(test_a_stop_survives_a_no_echo_dropout_and_is_released_after_3_seconds);
++  RUN_TEST(test_a_real_reading_in_the_middle_restarts_the_no_echo_wait);
++  RUN_TEST(test_no_echo_while_clear_changes_nothing);
++  RUN_TEST(test_silent_sensors_keep_the_last_reading_for_2_seconds);
++  RUN_TEST(test_silent_sensors_for_2_seconds_block_forward_and_flag_the_fault);
++  RUN_TEST(test_silent_sensors_still_allow_reverse_and_turning);
++  RUN_TEST(test_sensors_that_never_start_fault_2_seconds_after_boot);
++  RUN_TEST(test_the_fault_clears_when_ranges_come_back);
++  RUN_TEST(test_no_echo_wait_restarts_after_a_sensor_fault);
++  RUN_TEST(test_side_ranges_do_not_limit_the_robot_yet);
++  RUN_TEST(test_watchdog_still_stops_motors_in_the_clear);
+   return UNITY_END();
+ }
+diff --git a/Firmware/IsoCare/test/test_obstacle/test_obstacle.cpp b/Firmware/IsoCare/test/test_obstacle/test_obstacle.cpp
+new file mode 100644
+index 0000000..311f866
+--- /dev/null
++++ b/Firmware/IsoCare/test/test_obstacle/test_obstacle.cpp
+@@ -0,0 +1,187 @@
++// Unit tests for lib/controller/obstacle (range math + obstacle rule). Run with: pio test -e native
++#include <unity.h>
++
++#include "obstacle.h"
++
++using namespace ctl;
++
++void setUp() {}
++void tearDown() {}
++
++static ObstacleConfig cfg() { return ObstacleConfig{400, 150, 30, 100, 0}; }          // no-echo hold off
++static ObstacleConfig held() { return ObstacleConfig{400, 150, 30, 100, 3000}; }      // 3 s no-echo hold
++
++// --------------------------------------------------------------- echo to mm
++
++void test_echo_width_converts_to_distance() {
++  TEST_ASSERT_EQUAL_UINT16(1000, echo_us_to_mm(5831, 12000));  // 5831 us -> 1.000 m
++  TEST_ASSERT_EQUAL_UINT16(10, echo_us_to_mm(58, 12000));      // 58 us -> 1 cm
++  TEST_ASSERT_EQUAL_UINT16(1, echo_us_to_mm(6, 12000));        // a tiny pulse is a very close object, not "no echo"
++}
++
++void test_no_echo_and_too_late_are_invalid() {
++  TEST_ASSERT_EQUAL_UINT16(kRangeInvalid, echo_us_to_mm(0, 12000));
++  TEST_ASSERT_EQUAL_UINT16(kRangeInvalid, echo_us_to_mm(12001, 12000));
++  TEST_ASSERT_EQUAL_UINT16(kRangeInvalid, echo_us_to_mm(38000, 12000));  // the sensor's own "nothing there" pulse
++  TEST_ASSERT_TRUE(echo_us_to_mm(12000, 12000) != kRangeInvalid);        // exactly at the timeout is still a reading
++}
++
++// ----------------------------------------------------------------- classify
++
++void test_far_and_no_echo_are_clear() {
++  TEST_ASSERT_TRUE(classify_obstacle(1500, ObstacleState::Clear, cfg(), 0) == ObstacleState::Clear);
++  TEST_ASSERT_TRUE(classify_obstacle(kRangeInvalid, ObstacleState::Clear, cfg(), 0) == ObstacleState::Clear);
++}
++
++void test_with_the_hold_off_no_echo_releases_at_once() {
++  TEST_ASSERT_TRUE(classify_obstacle(kRangeInvalid, ObstacleState::Stop, cfg(), 0) == ObstacleState::Clear);
++  TEST_ASSERT_TRUE(classify_obstacle(kRangeInvalid, ObstacleState::Slow, cfg(), 0) == ObstacleState::Clear);
++}
++
++void test_thresholds_from_clear() {
++  TEST_ASSERT_TRUE(classify_obstacle(400, ObstacleState::Clear, cfg(), 0) == ObstacleState::Clear);
++  TEST_ASSERT_TRUE(classify_obstacle(399, ObstacleState::Clear, cfg(), 0) == ObstacleState::Slow);
++  TEST_ASSERT_TRUE(classify_obstacle(150, ObstacleState::Clear, cfg(), 0) == ObstacleState::Slow);
++  TEST_ASSERT_TRUE(classify_obstacle(149, ObstacleState::Clear, cfg(), 0) == ObstacleState::Stop);
++  TEST_ASSERT_TRUE(classify_obstacle(1, ObstacleState::Clear, cfg(), 0) == ObstacleState::Stop);
++}
++
++void test_hysteresis_keeps_slow_until_the_range_grows_past_the_margin() {
++  TEST_ASSERT_TRUE(classify_obstacle(429, ObstacleState::Slow, cfg(), 0) == ObstacleState::Slow);
++  TEST_ASSERT_TRUE(classify_obstacle(430, ObstacleState::Slow, cfg(), 0) == ObstacleState::Clear);
++}
++
++void test_hysteresis_keeps_stop_until_the_range_grows_past_the_margin() {
++  TEST_ASSERT_TRUE(classify_obstacle(179, ObstacleState::Stop, cfg(), 0) == ObstacleState::Stop);
++  TEST_ASSERT_TRUE(classify_obstacle(180, ObstacleState::Stop, cfg(), 0) == ObstacleState::Slow);  // not straight to Clear
++  TEST_ASSERT_TRUE(classify_obstacle(430, ObstacleState::Stop, cfg(), 0) == ObstacleState::Clear);
++}
++
++void test_zero_config_never_limits() {
++  const ObstacleConfig none{0, 0, 0, 0, 0};
++  TEST_ASSERT_TRUE(classify_obstacle(0, ObstacleState::Clear, none, 0) == ObstacleState::Clear);
++  TEST_ASSERT_TRUE(classify_obstacle(50, ObstacleState::Clear, none, 0) == ObstacleState::Clear);
++}
++
++// ------------------------------------------------------------ limit_forward
++
++static void check(ObstacleState s, int16_t l_in, int16_t r_in, int16_t l_exp, int16_t r_exp) {
++  int16_t l = l_in, r = r_in;
++  limit_forward(s, cfg(), l, r);
++  TEST_ASSERT_EQUAL_INT16(l_exp, l);
++  TEST_ASSERT_EQUAL_INT16(r_exp, r);
++}
++
++void test_clear_changes_nothing() {
++  check(ObstacleState::Clear, 200, 200, 200, 200);
++  check(ObstacleState::Clear, -300, 300, -300, 300);
++}
++
++void test_slow_limits_straight_forward_to_100() {
++  check(ObstacleState::Slow, 200, 200, 100, 100);
++  check(ObstacleState::Slow, 100, 100, 100, 100);   // already within the limit
++  check(ObstacleState::Slow, 60, 60, 60, 60);
++}
++
++void test_slow_keeps_the_turning_part() {
++  check(ObstacleState::Slow, 100, 300, 0, 200);     // forward 200 -> 100, turn kept (difference stays 200)
++  check(ObstacleState::Slow, 0, 200, 0, 200);       // pivot already at 100 mm/s forward
++  check(ObstacleState::Slow, 300, 100, 200, 0);
++}
++
++void test_slow_never_touches_reverse_or_spin() {
++  check(ObstacleState::Slow, -200, -200, -200, -200);
++  check(ObstacleState::Slow, -100, 100, -100, 100);
++}
++
++void test_stop_blocks_forward() {
++  check(ObstacleState::Stop, 200, 200, 0, 0);
++  check(ObstacleState::Stop, 1, 1, 0, 0);
++}
++
++void test_stop_turns_a_forward_arc_into_a_spin() {
++  check(ObstacleState::Stop, 0, 200, -100, 100);    // pivot about the left wheel moves the body forward: not allowed
++  check(ObstacleState::Stop, 200, 0, 100, -100);
++}
++
++void test_stop_allows_reverse_and_spin_on_the_spot() {
++  check(ObstacleState::Stop, -200, -200, -200, -200);
++  check(ObstacleState::Stop, -100, 100, -100, 100);
++  check(ObstacleState::Stop, 100, -100, 100, -100);
++  check(ObstacleState::Stop, 0, 0, 0, 0);
++}
++
++// For every pair of speeds: after limiting, the forward part is within the limit, the turning
++// part is unchanged (within 1 mm/s of integer rounding), and reverse motion is never reduced.
++void test_forward_part_is_limited_and_turn_part_is_kept_for_all_speeds() {
++  const ObstacleState states[] = {ObstacleState::Slow, ObstacleState::Stop};
++  for (ObstacleState st : states) {
++    const int forward_limit = (st == ObstacleState::Stop) ? 0 : 100;
++    for (int l = -300; l <= 300; l += 25) {
++      for (int r = -300; r <= 300; r += 25) {
++        int16_t ol = static_cast<int16_t>(l), orr = static_cast<int16_t>(r);
++        limit_forward(st, cfg(), ol, orr);
++        TEST_ASSERT_TRUE((ol + orr) <= 2 * forward_limit + 1);              // forward part within the limit
++        const int turn_in = r - l, turn_out = orr - ol;
++        TEST_ASSERT_TRUE(turn_out - turn_in <= 1 && turn_in - turn_out <= 1);  // turning part kept
++        if (l + r <= 2 * forward_limit) {                                    // nothing to limit: untouched
++          TEST_ASSERT_EQUAL_INT(l, ol);
++          TEST_ASSERT_EQUAL_INT(r, orr);
++        }
++      }
++    }
++  }
++}
++
++// ------------------------------------------------------------ no-echo hold
++
++void test_stop_is_held_while_no_echo_has_lasted_less_than_3_seconds() {
++  TEST_ASSERT_TRUE(classify_obstacle(kRangeInvalid, ObstacleState::Stop, held(), 0) == ObstacleState::Stop);
++  TEST_ASSERT_TRUE(classify_obstacle(kRangeInvalid, ObstacleState::Stop, held(), 2999) == ObstacleState::Stop);
++}
++
++void test_stop_is_released_after_3_seconds_of_no_echo() {
++  TEST_ASSERT_TRUE(classify_obstacle(kRangeInvalid, ObstacleState::Stop, held(), 3000) == ObstacleState::Clear);
++  TEST_ASSERT_TRUE(classify_obstacle(kRangeInvalid, ObstacleState::Stop, held(), 60000) == ObstacleState::Clear);
++}
++
++void test_slow_is_held_the_same_way() {
++  TEST_ASSERT_TRUE(classify_obstacle(kRangeInvalid, ObstacleState::Slow, held(), 2999) == ObstacleState::Slow);
++  TEST_ASSERT_TRUE(classify_obstacle(kRangeInvalid, ObstacleState::Slow, held(), 3000) == ObstacleState::Clear);
++}
++
++void test_no_echo_from_clear_stays_clear_whatever_the_timer() {
++  TEST_ASSERT_TRUE(classify_obstacle(kRangeInvalid, ObstacleState::Clear, held(), 0) == ObstacleState::Clear);
++}
++
++void test_a_valid_reading_is_judged_on_its_own_during_the_hold() {
++  TEST_ASSERT_TRUE(classify_obstacle(100, ObstacleState::Stop, held(), 0) == ObstacleState::Stop);
++  TEST_ASSERT_TRUE(classify_obstacle(300, ObstacleState::Stop, held(), 0) == ObstacleState::Slow);
++  TEST_ASSERT_TRUE(classify_obstacle(1000, ObstacleState::Stop, held(), 0) == ObstacleState::Clear);  // real evidence releases
++}
++
++int main(int, char**) {
++  UNITY_BEGIN();
++  RUN_TEST(test_echo_width_converts_to_distance);
++  RUN_TEST(test_no_echo_and_too_late_are_invalid);
++  RUN_TEST(test_far_and_no_echo_are_clear);
++  RUN_TEST(test_with_the_hold_off_no_echo_releases_at_once);
++  RUN_TEST(test_thresholds_from_clear);
++  RUN_TEST(test_hysteresis_keeps_slow_until_the_range_grows_past_the_margin);
++  RUN_TEST(test_hysteresis_keeps_stop_until_the_range_grows_past_the_margin);
++  RUN_TEST(test_zero_config_never_limits);
++  RUN_TEST(test_stop_is_held_while_no_echo_has_lasted_less_than_3_seconds);
++  RUN_TEST(test_stop_is_released_after_3_seconds_of_no_echo);
++  RUN_TEST(test_slow_is_held_the_same_way);
++  RUN_TEST(test_no_echo_from_clear_stays_clear_whatever_the_timer);
++  RUN_TEST(test_a_valid_reading_is_judged_on_its_own_during_the_hold);
++  RUN_TEST(test_clear_changes_nothing);
++  RUN_TEST(test_slow_limits_straight_forward_to_100);
++  RUN_TEST(test_slow_keeps_the_turning_part);
++  RUN_TEST(test_slow_never_touches_reverse_or_spin);
++  RUN_TEST(test_stop_blocks_forward);
++  RUN_TEST(test_stop_turns_a_forward_arc_into_a_spin);
++  RUN_TEST(test_stop_allows_reverse_and_spin_on_the_spot);
++  RUN_TEST(test_forward_part_is_limited_and_turn_part_is_kept_for_all_speeds);
++  return UNITY_END();
++}

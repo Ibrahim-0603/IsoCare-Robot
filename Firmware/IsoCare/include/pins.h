@@ -1,8 +1,11 @@
 // pins.h - single source of truth for ESP32 GPIO assignments.
 //
-// Source: esp32_pinmap.md v0.1 (Nov 17, 2026), with ONE change:
-//   TRIG_R / ECHO_R are swapped (TRIG_R = 12, ECHO_R = 5) so that the echo
-//   line is not on GPIO 12, the flash-voltage boot-strapping pin.
+// Source: esp32_pinmap.md v0.1 (Nov 17, 2026), with TWO changes:
+//   1. TRIG_R / ECHO_R are swapped (TRIG_R = 12, ECHO_R = 5) so that the echo
+//      line is not on GPIO 12, the flash-voltage boot-strapping pin.
+//   2. (Dec 18) GPIO 32 is now PULSE_SIG, the HW-827 pulse sensor signal (it was
+//      BATT_SENSE). Battery voltage is read by an INA219 on the I2C bus instead,
+//      and the MAX30102 / MAX30205 are no longer used.
 //
 // This file must match the wiring. If a pin moves, change this file,
 // esp32_pinmap.md and the wiring in the same commit.
@@ -32,7 +35,7 @@ constexpr uint8_t SERVO_1 = 18;
 constexpr uint8_t SERVO_2 = 19;
 constexpr uint8_t SERVO_3 = 23;
 
-// --- I2C bus: MPU6050, MAX30102, MLX90614, MAX30205 ---
+// --- I2C bus: MPU6050 (0x68), INA219 (0x40), MLX90614 (0x5A) ---
 constexpr uint8_t I2C_SDA = 21;
 constexpr uint8_t I2C_SCL = 22;
 
@@ -44,9 +47,9 @@ constexpr uint8_t ECHO_L = 16;
 constexpr uint8_t TRIG_R = 12;  // CHANGED from pin map (was ECHO_R)
 constexpr uint8_t ECHO_R = 5;   // CHANGED from pin map (was TRIG_R)
 
-// --- Safety and power sensing ---
+// --- Safety and vitals ---
 constexpr uint8_t ESTOP_SENSE = 33;  // E-stop NO contact to GND, internal pull-up; low = pressed
-constexpr uint8_t BATT_SENSE = 32;   // ADC1 channel 4, 100k / 27k divider + 100 nF
+constexpr uint8_t PULSE_SIG = 32;    // HW-827 pulse sensor S pin, ADC1 channel 4; power it from 3V3, never 5 V
 
 // ---------------------------------------------------------------------------
 // Compile-time check: no two functions may share a GPIO.
@@ -59,7 +62,7 @@ constexpr uint8_t ALL[] = {
     SERVO_1, SERVO_2, SERVO_3,
     I2C_SDA, I2C_SCL,
     TRIG_F, ECHO_F, TRIG_L, ECHO_L, TRIG_R, ECHO_R,
-    ESTOP_SENSE, BATT_SENSE,
+    ESTOP_SENSE, PULSE_SIG,
 };
 
 constexpr unsigned COUNT = sizeof(ALL) / sizeof(ALL[0]);

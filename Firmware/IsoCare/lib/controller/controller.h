@@ -3,8 +3,10 @@
 // What it does today:
 //   * keeps the latest wheel command and enforces the drive watchdog
 //   * answers SYSTEM_CMD (with the ACK status that depends on its state)
-//   * produces FAKE sensor data: ticks integrated from the commanded speed, a gyro
-//     rate derived from the wheel difference, and a fixed "clear" range
+//   * produces FAKE sensor data: ticks integrated from the commanded speed and a gyro
+//     rate derived from the wheel difference
+//   * reports the REAL ultrasonic ranges handed over by the sensors task, and applies the
+//     obstacle rule (slow / stop forward motion) to the wheel speeds
 //   * decides WHEN to emit SENSOR_DATA (50 Hz) and STATUS (on change + 2 Hz)
 //
 // As real drivers arrive, the fake parts are replaced one at a time. The watchdog,
@@ -19,6 +21,7 @@
 #include "dispatcher.h"
 #include "frame.h"
 #include "message.h"
+#include "obstacle.h"
 
 namespace ctl {
 
@@ -54,7 +57,9 @@ struct ControllerConfig {
   uint32_t gyro_cal_ms;       // how long a gyro recalibration takes
   float ticks_per_mm;         // fake encoder scale
   float wheelbase_mm;         // for the fake gyro rate
-  uint16_t fake_range_mm;     // what all three fake ultrasonics report
+  uint16_t fake_range_mm;     // what the ranges read until the first real set arrives
+  ObstacleConfig obstacle;    // slow / stop distances, hysteresis, slowed speed, no-echo hold
+  uint32_t range_stale_ms;    // no new ranges for this long = sensors silent: stop + RANGE_FAULT (0 = check off)
 };
 
 class Controller {
@@ -67,12 +72,27 @@ class Controller {
   // Run one control cycle (called every ~10 ms). May add SENSOR_DATA and/or STATUS to `out`.
   void step(uint32_t now_ms, TxBatch& out);
 
+  // Store the latest ultrasonic distances (the control task calls this when the sensors
+  // task has handed over a new set). The controller keeps them until the next set.
+  void set_ranges(const Ranges& r, uint32_t now_ms) {
+    ranges_ = r;
+    last_range_ms_ = now_ms;
+  }
+
   // True after a SoftReset was acknowledged: the glue code should reboot the chip.
   bool reboot_requested() const { return reboot_; }
 
   uint16_t flags() const;                       // the STATUS flags right now
   int16_t left_cmd_mmps() const { return left_cmd_; }
   int16_t right_cmd_mmps() const { return right_cmd_; }
+
+  // The wheel speeds the motors should really run at after the watchdog and the obstacle rule.
+  // This is what the motor driver will follow (the *_cmd_mmps above are only what was asked).
+  int16_t left_out_mmps() const { return left_out_; }
+  int16_t right_out_mmps() const { return right_out_; }
+  ObstacleState obstacle() const { return obst_; }
+  // True while the sensors task has been silent for too long (forward motion is blocked).
+  bool range_fault() const { return range_fault_; }
 
  private:
   void apply_system(proto::SystemCommand cmd, uint32_t now_ms, TxBatch& out);
@@ -92,6 +112,14 @@ class Controller {
   bool gyro_cal_;
   uint32_t gyro_cal_end_ms_;
   bool reboot_;
+  Ranges ranges_;
+  uint32_t last_range_ms_;      // when the last set of ranges arrived (or boot)
+  bool range_fault_;            // the sensors task has been silent for range_stale_ms
+  bool no_echo_active_;         // the front has been reporting no echo since no_echo_since_ms_
+  uint32_t no_echo_since_ms_;
+  ObstacleState obst_;
+  int16_t left_out_;
+  int16_t right_out_;
 };
 
 }  // namespace ctl

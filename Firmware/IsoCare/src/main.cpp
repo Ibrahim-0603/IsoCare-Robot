@@ -3,14 +3,15 @@
 // Speaks the real protocol but sends FAKE sensor data, so the ROS bridge can be pointed at
 // this board instead of fake_esp32.py. Real drivers replace the fake parts one at a time.
 //
-// Two tasks, both pinned to core 1 (WiFi lives on core 0):
+// Three tasks, all pinned to core 1 (WiFi lives on core 0):
 //   control (priority 3, fixed 100 Hz)  owns the Controller: watchdog, commands, data
 //   comms   (priority 2, about 500 Hz)  owns the link: reads bytes, parses, writes frames
-// A third "sensors" task joins when the first real slow sensor driver is added.
+//   sensors (priority 1, about 1 kHz)   owns the sensor drivers (ultrasonics for now)
 //
-// Data between them moves ONLY through two queues:
-//   g_cmd_q  comms   -> control   ctl::Event    (a drive or system command, or "link lost")
-//   g_tx_q   anything -> comms    ctl::TxFrame  (a finished wire frame to send)
+// Data between them moves ONLY through three queues:
+//   g_cmd_q    comms   -> control   ctl::Event    (a drive or system command, or "link lost")
+//   g_tx_q     anything -> comms    ctl::TxFrame  (a finished wire frame to send)
+//   g_range_q  sensors -> control   ctl::Ranges   (length 1: only the LATEST ranges are kept)
 #include <Arduino.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -25,15 +26,18 @@
 #include "link.h"
 #include "message.h"
 #include "pins.h"
+#include "ultrasonic.h"
 
 // Queues copy items byte for byte, so the item types must be plain data.
 static_assert(std::is_trivially_copyable<ctl::Event>::value, "Event must be copyable through a queue");
 static_assert(std::is_trivially_copyable<ctl::TxFrame>::value, "TxFrame must be copyable through a queue");
+static_assert(std::is_trivially_copyable<ctl::Ranges>::value, "Ranges must be copyable through a queue");
 
 namespace {
 
 QueueHandle_t g_cmd_q = nullptr;
 QueueHandle_t g_tx_q = nullptr;
+QueueHandle_t g_range_q = nullptr;
 
 ctl::ControllerConfig make_controller_config() {
   ctl::ControllerConfig c{};
@@ -44,7 +48,10 @@ ctl::ControllerConfig make_controller_config() {
   c.gyro_cal_ms = cfg::GYRO_CAL_MS;
   c.ticks_per_mm = cfg::ENC_COUNTS_PER_WHEEL_REV / (3.14159265f * cfg::WHEEL_DIAMETER_MM);
   c.wheelbase_mm = cfg::WHEELBASE_MM;
-  c.fake_range_mm = cfg::FAKE_RANGE_MM;
+  c.fake_range_mm = cfg::RANGE_INVALID_MM;   // until the first real reading: "no echo" (= clear)
+  c.obstacle = {cfg::OBST_SLOW_MM, cfg::OBST_STOP_MM, cfg::OBST_HYST_MM, cfg::SLOW_FORWARD_MMPS,
+                cfg::OBST_NO_ECHO_RELEASE_MS};
+  c.range_stale_ms = cfg::RANGE_STALE_MS;
   return c;
 }
 
@@ -76,6 +83,10 @@ void control_task(void*) {
       queue_batch(out);
     }
 
+    // 1b. The newest ultrasonic ranges, if the sensors task has published a new set.
+    ctl::Ranges ranges;
+    if (xQueueReceive(g_range_q, &ranges, 0) == pdTRUE) controller.set_ranges(ranges, now);
+
     // 2. One control cycle.
     ctl::TxBatch out;
     controller.step(now, out);
@@ -97,6 +108,19 @@ void control_task(void*) {
     }
 
     vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(cfg::CONTROL_PERIOD_MS));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// sensors task: owns the sensor drivers
+// ---------------------------------------------------------------------------
+void sensors_task(void*) {
+  ultra::begin();   // here, so the echo interrupts are attached from this task
+  ctl::Ranges ranges;
+  for (;;) {
+    // A finished echo (or a timeout) replaces whatever ranges were waiting in the queue.
+    if (ultra::poll(micros(), ranges)) xQueueOverwrite(g_range_q, &ranges);
+    vTaskDelay(pdMS_TO_TICKS(1));
   }
 }
 
@@ -192,10 +216,12 @@ void setup() {
 
   g_cmd_q = xQueueCreate(cfg::CMD_QUEUE_LEN, sizeof(ctl::Event));
   g_tx_q = xQueueCreate(cfg::TX_QUEUE_LEN, sizeof(ctl::TxFrame));
+  g_range_q = xQueueCreate(cfg::RANGE_QUEUE_LEN, sizeof(ctl::Ranges));
 
   xTaskCreatePinnedToCore(control_task, "control", cfg::TASK_STACK_BYTES, nullptr, cfg::PRIO_CONTROL,
                           nullptr, 1);
   xTaskCreatePinnedToCore(comms_task, "comms", cfg::TASK_STACK_BYTES, nullptr, cfg::PRIO_COMMS, nullptr, 1);
+  xTaskCreatePinnedToCore(sensors_task, "sensors", cfg::TASK_STACK_BYTES, nullptr, cfg::PRIO_SENSORS, nullptr, 1);
 }
 
 // The Arduino loop task has nothing to do; the two tasks above run everything.

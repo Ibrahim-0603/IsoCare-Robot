@@ -31,6 +31,9 @@ constexpr uint32_t FRAME_INTERBYTE_TIMEOUT_MS = 50;  // drop a partial frame  [p
 constexpr uint16_t OBST_SLOW_MM = 400;           // within 40 cm: limit forward speed  [protocol]
 constexpr uint16_t OBST_STOP_MM = 150;           // within 15 cm: block forward motion [protocol]
 constexpr int16_t SLOW_FORWARD_MMPS = 100;       // forward speed limit when slowed    [protocol]
+constexpr uint16_t OBST_HYST_MM = 30;            // range must grow this much past a threshold to relax a state
+constexpr uint32_t OBST_NO_ECHO_RELEASE_MS = 3000;  // no echo this long in a row before Slow / Stop is released
+constexpr uint32_t RANGE_STALE_MS = 2000;        // sensors task silent this long: stop forward + RANGE_FAULT
 constexpr int16_t MAX_WHEEL_SPEED_MMPS = 300;    // overall speed cap (0.3 m/s)
 
 // --- Drive geometry and encoders ---
@@ -56,6 +59,7 @@ constexpr uint32_t SERVO_TRAVEL_MS = 1500;       // TODO(calibrate): time we ass
 constexpr uint32_t ECHO_TIMEOUT_US = 12000;      // about 2 m round trip; no echo by then = no valid reading
 constexpr uint32_t ULTRASONIC_SLOT_MS = 15;      // one sensor per slot, sequentially, so they never overlap
                                                  // (3 sensors x 15 ms = about 22 Hz each)
+constexpr uint32_t ULTRASONIC_TRIGGER_US = 10;   // HC-SR04 trigger pulse width
 constexpr uint16_t RANGE_INVALID_MM = 0xFFFF;    // [protocol]
 
 // --- I2C ---
@@ -74,11 +78,11 @@ constexpr uint16_t BATT_LOW_MV = 10500;          // TODO(calibrate): decide the 
 // --- Skeleton phase: values for the FAKE data (removed as real drivers arrive) ---
 constexpr uint32_t GYRO_CAL_MS = 2000;           // protocol.md: robot stationary for about 2 s
 constexpr float WHEELBASE_MM = 200.0f;           // TODO(calibrate): only used for the fake gyro rate
-constexpr uint16_t FAKE_RANGE_MM = 1500;         // what the fake ultrasonics report ("path clear")
 
 // --- Queues between the tasks ---
 constexpr uint8_t CMD_QUEUE_LEN = 8;             // comms -> control: events
 constexpr uint8_t TX_QUEUE_LEN = 16;             // control/comms -> comms: frames to send
+constexpr uint8_t RANGE_QUEUE_LEN = 1;           // sensors -> control: ONLY the latest ranges (overwrite)
 
 // --- FreeRTOS tasks (stack sizes are in bytes on ESP32) ---
 constexpr uint32_t TASK_STACK_BYTES = 4096;      // TODO(calibrate): check high-water marks during bring-up

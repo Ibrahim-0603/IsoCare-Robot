@@ -1,6 +1,6 @@
 # IsoCare ESP32 Pin Map
 
-**Status:** draft v0.1 (Nov 17, 2026). Verify against the silkscreen of the actual board before wiring.
+**Status:** draft v0.2 (Dec 18, 2026). Changes since v0.1: right ultrasonic TRIG/ECHO swapped (as wired, matches `pins.h`); GPIO 32 is now the HW-827 pulse sensor instead of battery sense; MAX30102 and MAX30205 dropped, INA219 added on I2C. Verify against the silkscreen of the actual board before wiring.
 
 Assumes a 38-pin ESP32 dev board with an ESP32-WROOM-32 module. On a WROVER module, GPIO 16 and 17 are not available.
 
@@ -19,16 +19,16 @@ Assumes a 38-pin ESP32 dev board with an ESP32-WROOM-32 module. On a WROVER modu
 | SERVO_1 | 18 | out, PWM 50 Hz | Drawer 1 servo | 5 V rail power |
 | SERVO_2 | 19 | out, PWM 50 Hz | Drawer 2 servo | |
 | SERVO_3 | 23 | out, PWM 50 Hz | Drawer 3 servo | Spare if only 2 drawers |
-| I2C_SDA | 21 | i/o | MPU6050, MAX30102, MLX90614, MAX30205 | Start at 100 kHz |
-| I2C_SCL | 22 | out | Same four devices | |
+| I2C_SDA | 21 | i/o | MPU6050, INA219, MLX90614 | Start at 100 kHz |
+| I2C_SCL | 22 | out | Same three devices | |
 | TRIG_F | 4 | out | Front HC-SR04 TRIG | |
 | ECHO_F | 17 | in | Front HC-SR04 ECHO | Through a 1 kΩ / 2 kΩ divider |
 | TRIG_L | 14 | out | Left HC-SR04 TRIG | Pulses at boot, harmless for a trigger |
 | ECHO_L | 16 | in | Left HC-SR04 ECHO | Divider |
-| TRIG_R | 5 | out | Right HC-SR04 TRIG | Pulses at boot, harmless for a trigger |
-| ECHO_R | 12 | in | Right HC-SR04 ECHO | Strapping pin: the echo idles low, which is what boot needs. Divider |
+| TRIG_R | 12 | out | Right HC-SR04 TRIG | Swapped from v0.1 so the echo is not on GPIO 12 (flash-voltage strapping pin). The trigger idles low, which is what boot needs |
+| ECHO_R | 5 | in | Right HC-SR04 ECHO | Divider. Pulses at boot, harmless for an echo input |
 | ESTOP_SENSE | 33 | in, pull-up | E-stop NO contact to GND | Reads low when the E-stop is pressed |
-| BATT_SENSE | 32 | ADC1 | Battery divider (100 kΩ top / 27 kΩ bottom) | Plus a 100 nF to GND. About 2.7 V at a full pack. The ADC is nonlinear, so calibrate |
+| PULSE_SIG | 32 | ADC1 | HW-827 pulse sensor, S pin | Power the sensor from 3V3, not 5 V (its output can swing above 3.3 V). Analog, so it must stay on an ADC1 pin |
 
 That is 21 of the usable pins.
 
@@ -52,11 +52,10 @@ Nothing else is free. If you need more pins (lid servo, buttons, LED ring), the 
 | Device | Address |
 | --- | --- |
 | MPU6050 | 0x68 |
-| MAX30102 | 0x57 |
+| INA219 | 0x40 (default) |
 | MLX90614 | 0x5A |
-| MAX30205 | 0x48 (default) |
 
-No clashes. Breakout boards bring their own pull-up resistors, and four in parallel can add up to a too-strong pull-up. If the bus misbehaves, remove pull-ups until the total is about 2 kΩ or more. If the vitals sensors end up on a puck at the end of a long coiled cable, keep that cable short, stay at 100 kHz, and expect to move the puck to its own bus.
+No clashes. The MAX30102 (0x57) and MAX30205 (0x48) are not available and are no longer used; heart rate comes from the HW-827 on GPIO 32 and there is no SpO2. Battery voltage comes from the INA219 (bus voltage only). Breakout boards bring their own pull-up resistors, and several in parallel can add up to a too-strong pull-up. If the bus misbehaves, remove pull-ups until the total is about 2 kΩ or more. If the vitals sensors end up on a puck at the end of a long coiled cable, keep that cable short, stay at 100 kHz, and expect to move the puck to its own bus.
 
 ## Electrical rules
 
@@ -76,4 +75,4 @@ No clashes. Breakout boards bring their own pull-up resistors, and four in paral
 - Use the hardware pulse counters (PCNT) for quadrature decoding. Any GPIO can feed them, including the input-only pins.
 - Use LEDC for the four motor PWM channels (20 kHz is a good starting point, above hearing) and the three servo channels (50 Hz).
 - The default I2C pins (21, 22) are used as-is.
-- ADC: no Wi-Fi is used, but BATT_SENSE is on ADC1 anyway, which keeps it usable in any case.
+- ADC: PULSE_SIG is on ADC1, which keeps it usable with Wi-Fi on. ADC2 (GPIO 0, 2, 4, 12, 13, 14, 15, 25, 26, 27) cannot be read while Wi-Fi is running.

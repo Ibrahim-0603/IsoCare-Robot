@@ -34,6 +34,7 @@ static ControllerConfig test_config() {
   c.ticks_per_mm = 10.0f;
   c.wheelbase_mm = 200.0f;
   c.fake_range_mm = 1500;
+  c.obstacle = ObstacleConfig{400, 150, 30, 100, 0};   // no-echo hold off by default; see real_config()
   return c;
 }
 
@@ -64,7 +65,7 @@ struct Harness {
   proto::Status last_status{};
   proto::Ack last_ack{};
 
-  explicit Harness(uint32_t boot) : ctl(test_config(), boot), now(boot) {}
+  explicit Harness(uint32_t boot, const ControllerConfig& c = test_config()) : ctl(c, boot), now(boot) {}
 
   void consume(const TxBatch& b) {
     for (size_t i = 0; i < b.count; ++i) {
@@ -109,7 +110,24 @@ struct Harness {
       now += 10;
     }
   }
+  // Like run(), and the sensors task also hands over `ranges` every 50 ms (the real one does it every ~15 ms).
+  void run_with_ranges(uint32_t ms, const Ranges& ranges, bool heartbeat = false, int16_t l = 0, int16_t r = 0) {
+    for (uint32_t t = 0; t < ms; t += 10) {
+      if (t % 50 == 0) ctl.set_ranges(ranges, now);
+      if (heartbeat && t % 50 == 0) send(drive(l, r));
+      step();
+      now += 10;
+    }
+  }
 };
+
+// The real timing: no-echo hold 3 s, silent sensors 2 s.
+static ControllerConfig real_config() {
+  ControllerConfig c = test_config();
+  c.obstacle.no_echo_release_ms = 3000;
+  c.range_stale_ms = 2000;
+  return c;
+}
 
 // --------------------------------------------------------------- dispatcher
 
@@ -357,6 +375,183 @@ void test_events_with_kind_none_do_nothing() {
   TEST_ASSERT_EQUAL_INT(0, h.ack_count);
 }
 
+// ----------------------------------------------------------- obstacle rule
+
+static Ranges front_at(uint16_t mm) { return Ranges{mm, 1500, 1500}; }
+
+void test_real_ranges_replace_the_initial_ones() {
+  Harness h(0);
+  h.ctl.set_ranges(Ranges{300, 700, kRangeInvalid}, h.now);
+  h.step();
+  TEST_ASSERT_EQUAL_UINT16(300, h.last_sensor.range_front_mm);
+  TEST_ASSERT_EQUAL_UINT16(700, h.last_sensor.range_left_mm);
+  TEST_ASSERT_EQUAL_UINT16(kRangeInvalid, h.last_sensor.range_right_mm);
+}
+
+void test_slow_zone_limits_forward_speed_and_sets_the_flag() {
+  Harness h(0);
+  h.ctl.set_ranges(front_at(300), h.now);
+  h.run(1000, true, 200, 200);
+  TEST_ASSERT_BITS_HIGH(sf::kObstSlow, h.last_status.flags);
+  TEST_ASSERT_BITS_LOW(sf::kObstStop, h.last_status.flags);
+  TEST_ASSERT_EQUAL_INT16(100, h.ctl.left_out_mmps());
+  TEST_ASSERT_EQUAL_INT16(100, h.ctl.right_out_mmps());
+  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_cmd_mmps());                 // what was asked is untouched
+  TEST_ASSERT_INT_WITHIN(20, 1000, h.last_sensor.left_ticks);          // 100 mm/s x 10 ticks/mm x 1 s, not 2000
+}
+
+void test_stop_zone_blocks_forward_and_sets_the_flag_at_once() {
+  Harness h(0);
+  h.step();
+  const int before = h.status_count;
+  h.ctl.set_ranges(front_at(100), h.now);
+  h.now += 10;
+  h.step();
+  TEST_ASSERT_EQUAL_INT(before + 1, h.status_count);                   // STATUS goes out on the change
+  TEST_ASSERT_BITS_HIGH(sf::kObstStop, h.last_status.flags);
+
+  h.run(500, true, 200, 200);
+  TEST_ASSERT_EQUAL_INT16(0, h.ctl.left_out_mmps());
+  TEST_ASSERT_EQUAL_INT16(0, h.ctl.right_out_mmps());
+  TEST_ASSERT_EQUAL_INT32(0, h.last_sensor.left_ticks);
+  TEST_ASSERT_EQUAL_INT32(0, h.last_sensor.right_ticks);
+}
+
+void test_stop_zone_still_allows_reverse_and_turning_on_the_spot() {
+  Harness h(0);
+  h.ctl.set_ranges(front_at(100), h.now);
+  h.run(500, true, -200, -200);                                        // reverse
+  TEST_ASSERT_TRUE(h.last_sensor.left_ticks < -900);
+  Harness t(0);
+  t.ctl.set_ranges(front_at(100), t.now);
+  t.run(500, true, -100, 100);                                         // spin on the spot
+  TEST_ASSERT_TRUE(t.last_sensor.gyro_z_cdps > 0);
+  TEST_ASSERT_EQUAL_INT16(-100, t.ctl.left_out_mmps());
+  TEST_ASSERT_EQUAL_INT16(100, t.ctl.right_out_mmps());
+}
+
+void test_a_stop_survives_a_no_echo_dropout_and_is_released_after_3_seconds() {
+  Harness h(0, real_config());
+  h.run_with_ranges(200, front_at(100), true, 200, 200);
+  TEST_ASSERT_BITS_HIGH(sf::kObstStop, h.last_status.flags);
+
+  const Ranges none{kRangeInvalid, 1500, 1500};
+  h.run_with_ranges(2900, none, true, 200, 200);                       // 2.9 s of no echo: still held
+  TEST_ASSERT_BITS_HIGH(sf::kObstStop, h.last_status.flags);
+  TEST_ASSERT_EQUAL_INT16(0, h.ctl.left_out_mmps());
+  TEST_ASSERT_BITS_LOW(sf::kRangeFault, h.last_status.flags);          // the sensors are alive, just hearing nothing
+
+  h.run_with_ranges(200, none, true, 200, 200);                        // past 3 s: released
+  TEST_ASSERT_BITS_LOW(sf::kObstStop | sf::kObstSlow, h.last_status.flags);
+  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_out_mmps());
+  TEST_ASSERT_EQUAL_INT16(200, h.ctl.right_out_mmps());
+}
+
+void test_a_real_reading_in_the_middle_restarts_the_no_echo_wait() {
+  Harness h(0, real_config());
+  h.run_with_ranges(200, front_at(100), true, 200, 200);
+  const Ranges none{kRangeInvalid, 1500, 1500};
+  h.run_with_ranges(2000, none, true, 200, 200);
+  h.run_with_ranges(50, front_at(100), true, 200, 200);                // the wall is seen again
+  h.run_with_ranges(2900, none, true, 200, 200);                       // a fresh 2.9 s of no echo
+  TEST_ASSERT_BITS_HIGH(sf::kObstStop, h.last_status.flags);
+  h.run_with_ranges(200, none, true, 200, 200);
+  TEST_ASSERT_BITS_LOW(sf::kObstStop, h.last_status.flags);
+}
+
+void test_no_echo_while_clear_changes_nothing() {
+  Harness h(0, real_config());
+  h.run_with_ranges(500, Ranges{kRangeInvalid, kRangeInvalid, kRangeInvalid}, true, 200, 200);
+  TEST_ASSERT_BITS_LOW(sf::kObstStop | sf::kObstSlow | sf::kRangeFault, h.last_status.flags);
+  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_out_mmps());
+}
+
+// ------------------------------------------------- silent sensors task
+
+void test_silent_sensors_keep_the_last_reading_for_2_seconds() {
+  Harness h(0, real_config());
+  h.run_with_ranges(100, front_at(1500), true, 200, 200);              // one last set of ranges at t = 0
+  h.run(1800, true, 200, 200);                                         // then silence, up to 1.9 s
+  TEST_ASSERT_BITS_LOW(sf::kRangeFault, h.last_status.flags);
+  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_out_mmps());                 // still driving on the last reading
+  TEST_ASSERT_EQUAL_UINT16(1500, h.last_sensor.range_front_mm);
+  TEST_ASSERT_FALSE(h.ctl.range_fault());
+}
+
+void test_silent_sensors_for_2_seconds_block_forward_and_flag_the_fault() {
+  Harness h(0, real_config());
+  h.run_with_ranges(100, front_at(1500), true, 200, 200);
+  const int before = h.status_count;
+  h.run(2000, true, 200, 200);                                         // silence reaches 2 s
+  TEST_ASSERT_TRUE(h.ctl.range_fault());
+  TEST_ASSERT_BITS_HIGH(sf::kRangeFault, h.last_status.flags);
+  TEST_ASSERT_TRUE(h.status_count > before);
+  TEST_ASSERT_EQUAL_INT16(0, h.ctl.left_out_mmps());                   // forward blocked
+  TEST_ASSERT_EQUAL_INT16(0, h.ctl.right_out_mmps());
+  TEST_ASSERT_EQUAL_UINT16(kRangeInvalid, h.last_sensor.range_front_mm);   // old distances are not passed on as current
+  TEST_ASSERT_EQUAL_UINT16(kRangeInvalid, h.last_sensor.range_left_mm);
+}
+
+void test_silent_sensors_still_allow_reverse_and_turning() {
+  Harness h(0, real_config());
+  h.run(2100, true, -200, -200);
+  TEST_ASSERT_TRUE(h.ctl.range_fault());
+  TEST_ASSERT_EQUAL_INT16(-200, h.ctl.left_out_mmps());
+  Harness t(0, real_config());
+  t.run(2100, true, -100, 100);
+  TEST_ASSERT_EQUAL_INT16(-100, t.ctl.left_out_mmps());
+  TEST_ASSERT_EQUAL_INT16(100, t.ctl.right_out_mmps());
+}
+
+void test_sensors_that_never_start_fault_2_seconds_after_boot() {
+  Harness h(0, real_config());
+  h.run(1900, true, 200, 200);
+  TEST_ASSERT_FALSE(h.ctl.range_fault());
+  h.run(200, true, 200, 200);
+  TEST_ASSERT_TRUE(h.ctl.range_fault());
+}
+
+void test_the_fault_clears_when_ranges_come_back() {
+  Harness h(0, real_config());
+  h.run(2100, true, 200, 200);
+  TEST_ASSERT_TRUE(h.ctl.range_fault());
+  h.run_with_ranges(100, front_at(1500), true, 200, 200);
+  TEST_ASSERT_FALSE(h.ctl.range_fault());
+  TEST_ASSERT_BITS_LOW(sf::kRangeFault, h.last_status.flags);
+  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_out_mmps());
+  TEST_ASSERT_EQUAL_UINT16(1500, h.last_sensor.range_front_mm);
+}
+
+void test_no_echo_wait_restarts_after_a_sensor_fault() {
+  Harness h(0, real_config());
+  h.run_with_ranges(200, front_at(100), true, 200, 200);               // Stop
+  h.run(2100, true, 200, 200);                                         // sensors go silent: fault, Stop frozen
+  TEST_ASSERT_TRUE(h.ctl.range_fault());
+  const Ranges none{kRangeInvalid, 1500, 1500};
+  h.run_with_ranges(100, none, true, 200, 200);                        // they come back, hearing nothing
+  TEST_ASSERT_FALSE(h.ctl.range_fault());
+  TEST_ASSERT_BITS_HIGH(sf::kObstStop, h.last_status.flags);           // the 3 s wait starts now, not earlier
+  h.run_with_ranges(3000, none, true, 200, 200);
+  TEST_ASSERT_BITS_LOW(sf::kObstStop, h.last_status.flags);
+}
+
+void test_side_ranges_do_not_limit_the_robot_yet() {
+  Harness h(0);
+  h.ctl.set_ranges(Ranges{1500, 50, 50}, h.now);
+  h.run(200, true, 200, 200);
+  TEST_ASSERT_BITS_LOW(sf::kObstStop | sf::kObstSlow, h.last_status.flags);
+  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_out_mmps());
+}
+
+void test_watchdog_still_stops_motors_in_the_clear() {
+  Harness h(0);
+  h.ctl.set_ranges(front_at(1500), h.now);
+  h.run(100, true, 200, 200);
+  h.run(700, false);                                                   // heartbeat stops
+  TEST_ASSERT_EQUAL_INT16(0, h.ctl.left_out_mmps());
+  TEST_ASSERT_BITS_HIGH(sf::kWatchdog, h.last_status.flags);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_dispatch_valid_drive_gives_event_and_no_ack);
@@ -381,5 +576,20 @@ int main(int, char**) {
   RUN_TEST(test_gyro_recalibration_flow);
   RUN_TEST(test_clear_fault_and_soft_reset);
   RUN_TEST(test_events_with_kind_none_do_nothing);
+  RUN_TEST(test_real_ranges_replace_the_initial_ones);
+  RUN_TEST(test_slow_zone_limits_forward_speed_and_sets_the_flag);
+  RUN_TEST(test_stop_zone_blocks_forward_and_sets_the_flag_at_once);
+  RUN_TEST(test_stop_zone_still_allows_reverse_and_turning_on_the_spot);
+  RUN_TEST(test_a_stop_survives_a_no_echo_dropout_and_is_released_after_3_seconds);
+  RUN_TEST(test_a_real_reading_in_the_middle_restarts_the_no_echo_wait);
+  RUN_TEST(test_no_echo_while_clear_changes_nothing);
+  RUN_TEST(test_silent_sensors_keep_the_last_reading_for_2_seconds);
+  RUN_TEST(test_silent_sensors_for_2_seconds_block_forward_and_flag_the_fault);
+  RUN_TEST(test_silent_sensors_still_allow_reverse_and_turning);
+  RUN_TEST(test_sensors_that_never_start_fault_2_seconds_after_boot);
+  RUN_TEST(test_the_fault_clears_when_ranges_come_back);
+  RUN_TEST(test_no_echo_wait_restarts_after_a_sensor_fault);
+  RUN_TEST(test_side_ranges_do_not_limit_the_robot_yet);
+  RUN_TEST(test_watchdog_still_stops_motors_in_the_clear);
   return UNITY_END();
 }
