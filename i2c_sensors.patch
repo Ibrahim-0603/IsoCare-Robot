@@ -1,0 +1,925 @@
+diff --git a/Firmware/IsoCare/include/config.h b/Firmware/IsoCare/include/config.h
+index bf6cbc7..3b849e6 100644
+--- a/Firmware/IsoCare/include/config.h
++++ b/Firmware/IsoCare/include/config.h
+@@ -66,23 +66,28 @@ constexpr uint16_t RANGE_INVALID_MM = 0xFFFF;    // [protocol]
+ constexpr uint32_t I2C_CLOCK_HZ = 100000;        // start at 100 kHz
+ constexpr uint16_t I2C_TIMEOUT_MS = 20;          // a hung device must not stall the bus forever
+ constexpr uint8_t ADDR_MPU6050 = 0x68;           // AD0 tied to GND
+-constexpr uint8_t ADDR_MAX30102 = 0x57;
++constexpr uint8_t ADDR_INA219 = 0x40;            // battery voltage (A0, A1 to GND). MAX30102 / MAX30205 are not used
+ constexpr uint8_t ADDR_MLX90614 = 0x5A;
+-constexpr uint8_t ADDR_MAX30205 = 0x48;
+ 
+-// --- Battery sense (divider 100k top / 27k bottom) ---
+-constexpr float BATT_DIV_TOP_OHM = 100000.0f;
+-constexpr float BATT_DIV_BOTTOM_OHM = 27000.0f;
+-constexpr uint16_t BATT_LOW_MV = 10500;          // TODO(calibrate): decide the warning level (3S pack)
++// --- I2C sensors task timing ---
++constexpr uint32_t GYRO_SAMPLE_MS = 10;          // MPU6050 read at 100 Hz (its own output rate)
++constexpr uint32_t BATTERY_SAMPLE_MS = 100;      // INA219 read at 10 Hz
++constexpr uint8_t I2C_FAIL_LIMIT = 5;            // this many failed reads in a row: sensor "not answering"
++constexpr uint32_t I2C_RETRY_MS = 500;           // while the MPU6050 is not answering, try to set it up again this often
++constexpr uint32_t I2C_STALE_MS = 500;           // no I2C readings at all for this long: IMU_FAULT
+ 
+-// --- Skeleton phase: values for the FAKE data (removed as real drivers arrive) ---
++// --- Gyro calibration ---
+ constexpr uint32_t GYRO_CAL_MS = 2000;           // protocol.md: robot stationary for about 2 s
+-constexpr float WHEELBASE_MM = 200.0f;           // TODO(calibrate): only used for the fake gyro rate
++constexpr bool GYRO_CAL_AT_BOOT = true;          // THE SWITCH: calibrate at every power-up (robot must be still for the
++                                                 // first 2 s). Set false to calibrate only on the Recalibrate command.
++constexpr uint16_t GYRO_CAL_MIN_SAMPLES = 20;    // fewer samples in the window (2 s = about 200): no new bias
++constexpr uint16_t GYRO_CAL_MAX_SPREAD_CDPS = 300;  // TODO(calibrate): spread above 3 deg/s means the robot moved
+ 
+ // --- Queues between the tasks ---
+ constexpr uint8_t CMD_QUEUE_LEN = 8;             // comms -> control: events
+ constexpr uint8_t TX_QUEUE_LEN = 16;             // control/comms -> comms: frames to send
+ constexpr uint8_t RANGE_QUEUE_LEN = 1;           // sensors -> control: ONLY the latest ranges (overwrite)
++constexpr uint8_t I2C_QUEUE_LEN = 1;             // sensors -> control: ONLY the latest I2C readings (overwrite)
+ 
+ // --- FreeRTOS tasks (stack sizes are in bytes on ESP32) ---
+ constexpr uint32_t TASK_STACK_BYTES = 4096;      // TODO(calibrate): check high-water marks during bring-up
+diff --git a/Firmware/IsoCare/lib/controller/controller.cpp b/Firmware/IsoCare/lib/controller/controller.cpp
+index 94bb625..03ead2b 100644
+--- a/Firmware/IsoCare/lib/controller/controller.cpp
++++ b/Firmware/IsoCare/lib/controller/controller.cpp
+@@ -18,9 +18,6 @@ inline int16_t clamp_speed(int16_t v, int16_t limit) {
+   return v;
+ }
+ 
+-constexpr double kPi = 3.14159265358979323846;
+-constexpr double kRadPerSecToCentiDegPerSec = 180.0 / kPi * 100.0;
+-
+ }  // namespace
+ 
+ Controller::Controller(const ControllerConfig& cfg, uint32_t boot_ms)
+@@ -46,7 +43,18 @@ Controller::Controller(const ControllerConfig& cfg, uint32_t boot_ms)
+       no_echo_since_ms_(0),
+       obst_(ObstacleState::Clear),
+       left_out_(0),
+-      right_out_(0) {}
++      right_out_(0),
++      i2c_{0, 0, true, 0},      // "gyro ok" until told otherwise, so boot does not flash IMU_FAULT
++      last_i2c_ms_(boot_ms),    // like the watchdog: silence counts from boot
++      imu_fault_(false),
++      gyro_bias_cdps_(0),
++      cal_sum_(0),
++      cal_n_(0),
++      cal_min_(0),
++      cal_max_(0),
++      cal_last_seq_(0) {
++  if (c_.gyro_cal_at_boot) start_gyro_cal(boot_ms);
++}
+ 
+ uint16_t Controller::flags() const {
+   uint16_t f = 0;
+@@ -55,6 +63,7 @@ uint16_t Controller::flags() const {
+   if (obst_ == ObstacleState::Slow) f |= proto::status_flag::kObstSlow;
+   if (obst_ == ObstacleState::Stop) f |= proto::status_flag::kObstStop;
+   if (range_fault_) f |= proto::status_flag::kRangeFault;
++  if (imu_fault_) f |= proto::status_flag::kImuFault;
+   return f;
+ }
+ 
+@@ -91,8 +100,7 @@ void Controller::apply_system(proto::SystemCommand cmd, uint32_t now_ms, TxBatch
+       if (gyro_cal_) {
+         status = proto::AckStatus::Busy;  // already running
+       } else {
+-        gyro_cal_ = true;
+-        gyro_cal_end_ms_ = now_ms + c_.gyro_cal_ms;
++        start_gyro_cal(now_ms);
+       }
+       break;
+     case proto::SystemCommand::ClearFault:
+@@ -112,7 +120,13 @@ void Controller::step(uint32_t now_ms, TxBatch& out) {
+   if (!watchdog_ && static_cast<uint32_t>(now_ms - last_drive_ms_) >= c_.watchdog_ms) {
+     watchdog_ = true;
+   }
+-  if (gyro_cal_ && reached(now_ms, gyro_cal_end_ms_)) gyro_cal_ = false;
++
++  // I2C sensors: the gyro is faulty when it does not answer, or when no I2C readings arrive at all.
++  // The gyro calibration runs on the raw samples (see update_gyro_cal).
++  const bool i2c_stale =
++      c_.i2c_stale_ms != 0 && static_cast<uint32_t>(now_ms - last_i2c_ms_) >= c_.i2c_stale_ms;
++  imu_fault_ = i2c_stale || !i2c_.gyro_ok;
++  update_gyro_cal(now_ms);
+ 
+   // Sensors silent: no new ranges for range_stale_ms. The last reading is trusted until then;
+   // after that the robot cannot see, so forward motion is blocked and RANGE_FAULT is set.
+@@ -152,15 +166,13 @@ void Controller::step(uint32_t now_ms, TxBatch& out) {
+     m.right_ticks = static_cast<int32_t>(lround(right_acc_));
+     m.t_ms = now_ms;
+ 
+-    // FAKE gyro: yaw rate from the wheel difference. Positive = counter-clockwise,
+-    // so the right wheel running faster than the left gives a positive rate.
+-    double gyro = 0.0;
+-    if (c_.wheelbase_mm > 0.0f) {
+-      gyro = (right - left) / static_cast<double>(c_.wheelbase_mm) * kRadPerSecToCentiDegPerSec;
+-    }
+-    if (gyro > 32767.0) gyro = 32767.0;
+-    if (gyro < -32768.0) gyro = -32768.0;
+-    m.gyro_z_cdps = static_cast<int16_t>(lround(gyro));
++    // Real gyro: raw rate minus the calibrated bias. While the IMU is faulty the rate is 0 and
++    // IMU_FAULT is set, so the Pi falls back to the wheel difference for heading.
++    int32_t gyro = 0;
++    if (!imu_fault_) gyro = static_cast<int32_t>(i2c_.gyro_raw_cdps) - gyro_bias_cdps_;
++    if (gyro > 32767) gyro = 32767;
++    if (gyro < -32768) gyro = -32768;
++    m.gyro_z_cdps = static_cast<int16_t>(gyro);
+ 
+     // Silent sensors: do not pass the old distances on as if they were current.
+     m.range_front_mm = range_fault_ ? kRangeInvalid : ranges_.front_mm;
+@@ -177,11 +189,51 @@ void Controller::step(uint32_t now_ms, TxBatch& out) {
+   // STATUS: immediately on any change, plus every status_period_ms.
+   const uint16_t f = flags();
+   if (!status_sent_ || f != last_status_flags_ || reached(now_ms, next_status_ms_)) {
+-    out.add(proto::Status{f, 0});  // battery_mv 0 = "no voltage sensing yet"
++    out.add(proto::Status{f, i2c_stale ? static_cast<uint16_t>(0) : i2c_.battery_mv});  // 0 = no valid reading
+     status_sent_ = true;
+     last_status_flags_ = f;
+     next_status_ms_ = now_ms + c_.status_period_ms;
+   }
+ }
+ 
++// Start a gyro calibration: forget any samples gathered so far and begin a new window.
++void Controller::start_gyro_cal(uint32_t now_ms) {
++  gyro_cal_ = true;
++  gyro_cal_end_ms_ = now_ms + c_.gyro_cal_ms;
++  cal_sum_ = 0;
++  cal_n_ = 0;
++  cal_min_ = INT16_MAX;
++  cal_max_ = INT16_MIN;
++  cal_last_seq_ = i2c_.gyro_seq;  // samples from before this moment do not count
++}
++
++// While calibrating, average every new raw gyro sample once. At the end of the window:
++//   * too few samples (the gyro is missing or silent): finish without a new bias
++//   * samples too spread out (the robot was moving): start the window again, GYRO_CAL stays set
++//   * otherwise: the average is the new bias
++void Controller::update_gyro_cal(uint32_t now_ms) {
++  if (!gyro_cal_) return;
++
++  if (!imu_fault_ && i2c_.gyro_seq != cal_last_seq_) {
++    cal_last_seq_ = i2c_.gyro_seq;
++    cal_sum_ += i2c_.gyro_raw_cdps;
++    ++cal_n_;
++    if (i2c_.gyro_raw_cdps < cal_min_) cal_min_ = i2c_.gyro_raw_cdps;
++    if (i2c_.gyro_raw_cdps > cal_max_) cal_max_ = i2c_.gyro_raw_cdps;
++  }
++  if (!reached(now_ms, gyro_cal_end_ms_)) return;
++
++  if (cal_n_ < c_.gyro_cal_min_samples) {
++    gyro_cal_ = false;
++    return;
++  }
++  if (static_cast<int32_t>(cal_max_) - cal_min_ > c_.gyro_cal_max_spread_cdps) {
++    start_gyro_cal(now_ms);
++    return;
++  }
++  const int64_t n = static_cast<int64_t>(cal_n_);
++  gyro_bias_cdps_ = static_cast<int32_t>((cal_sum_ >= 0 ? cal_sum_ + n / 2 : cal_sum_ - n / 2) / n);
++  gyro_cal_ = false;
++}
++
+ }  // namespace ctl
+diff --git a/Firmware/IsoCare/lib/controller/controller.h b/Firmware/IsoCare/lib/controller/controller.h
+index 5c62176..c5bd7a1 100644
+--- a/Firmware/IsoCare/lib/controller/controller.h
++++ b/Firmware/IsoCare/lib/controller/controller.h
+@@ -3,8 +3,9 @@
+ // What it does today:
+ //   * keeps the latest wheel command and enforces the drive watchdog
+ //   * answers SYSTEM_CMD (with the ACK status that depends on its state)
+-//   * produces FAKE sensor data: ticks integrated from the commanded speed and a gyro
+-//     rate derived from the wheel difference
++//   * produces FAKE encoder ticks, integrated from the commanded speed
++//   * reports the REAL gyro rate (bias removed here, see gyro calibration) and the battery voltage
++//     handed over by the sensors task
+ //   * reports the REAL ultrasonic ranges handed over by the sensors task, and applies the
+ //     obstacle rule (slow / stop forward motion) to the wheel speeds
+ //   * decides WHEN to emit SENSOR_DATA (50 Hz) and STATUS (on change + 2 Hz)
+@@ -20,6 +21,7 @@
+ 
+ #include "dispatcher.h"
+ #include "frame.h"
++#include "i2c_readings.h"
+ #include "message.h"
+ #include "obstacle.h"
+ 
+@@ -56,10 +58,13 @@ struct ControllerConfig {
+   uint32_t status_period_ms;  // STATUS repeat period (500 = 2 Hz)
+   uint32_t gyro_cal_ms;       // how long a gyro recalibration takes
+   float ticks_per_mm;         // fake encoder scale
+-  float wheelbase_mm;         // for the fake gyro rate
+   uint16_t fake_range_mm;     // what the ranges read until the first real set arrives
+   ObstacleConfig obstacle;    // slow / stop distances, hysteresis, slowed speed, no-echo hold
+   uint32_t range_stale_ms;    // no new ranges for this long = sensors silent: stop + RANGE_FAULT (0 = check off)
++  bool gyro_cal_at_boot;      // start a gyro calibration at power-up (robot must be still for gyro_cal_ms)
++  uint16_t gyro_cal_min_samples;      // fewer samples than this: the calibration ends without a new bias
++  uint16_t gyro_cal_max_spread_cdps;  // samples spread wider than this: the robot moved, start over
++  uint32_t i2c_stale_ms;      // no new I2C readings for this long: IMU_FAULT, battery unknown (0 = check off)
+ };
+ 
+ class Controller {
+@@ -94,8 +99,18 @@ class Controller {
+   // True while the sensors task has been silent for too long (forward motion is blocked).
+   bool range_fault() const { return range_fault_; }
+ 
++  // Store the latest I2C readings (gyro rate, battery voltage) from the sensors task.
++  void set_i2c(const I2cReadings& r, uint32_t now_ms) {
++    i2c_ = r;
++    last_i2c_ms_ = now_ms;
++  }
++  bool imu_fault() const { return imu_fault_; }
++  int32_t gyro_bias_cdps() const { return gyro_bias_cdps_; }
++
+  private:
+   void apply_system(proto::SystemCommand cmd, uint32_t now_ms, TxBatch& out);
++  void start_gyro_cal(uint32_t now_ms);
++  void update_gyro_cal(uint32_t now_ms);
+ 
+   ControllerConfig c_;
+   int16_t left_cmd_;
+@@ -120,6 +135,14 @@ class Controller {
+   ObstacleState obst_;
+   int16_t left_out_;
+   int16_t right_out_;
++  I2cReadings i2c_;
++  uint32_t last_i2c_ms_;        // when the last I2C readings arrived (or boot)
++  bool imu_fault_;              // gyro not answering, or the I2C readings stopped arriving
++  int32_t gyro_bias_cdps_;      // subtracted from the raw gyro rate
++  int64_t cal_sum_;             // calibration in progress: sum of raw samples,
++  uint32_t cal_n_;              //   their count,
++  int16_t cal_min_, cal_max_;   //   and their extremes
++  uint32_t cal_last_seq_;       //   last gyro sample already counted
+ };
+ 
+ }  // namespace ctl
+diff --git a/Firmware/IsoCare/lib/controller/i2c_readings.cpp b/Firmware/IsoCare/lib/controller/i2c_readings.cpp
+new file mode 100644
+index 0000000..56e8cf7
+--- /dev/null
++++ b/Firmware/IsoCare/lib/controller/i2c_readings.cpp
+@@ -0,0 +1,20 @@
++#include "i2c_readings.h"
++
++namespace ctl {
++
++int16_t mpu_raw_to_cdps(int16_t raw) {
++  // cdps = raw / 65.5 * 100 = raw * 200 / 131, rounded to nearest.
++  const int32_t scaled = static_cast<int32_t>(raw) * 200;
++  int32_t cdps = (scaled + (scaled >= 0 ? 65 : -65)) / 131;
++  if (cdps > 32767) cdps = 32767;
++  if (cdps < -32767) cdps = -32767;
++  return static_cast<int16_t>(cdps);
++}
++
++uint16_t ina219_bus_to_mv(uint16_t reg, bool& valid) {
++  valid = (reg & 0x0001u) == 0;
++  if (!valid) return 0;
++  return static_cast<uint16_t>((reg >> 3) * 4u);
++}
++
++}  // namespace ctl
+diff --git a/Firmware/IsoCare/lib/controller/i2c_readings.h b/Firmware/IsoCare/lib/controller/i2c_readings.h
+new file mode 100644
+index 0000000..be3d986
+--- /dev/null
++++ b/Firmware/IsoCare/lib/controller/i2c_readings.h
+@@ -0,0 +1,29 @@
++// i2c_readings.h - what the I2C sensors hand to the control task, and the unit conversions.
++//
++// Pure logic, no Arduino headers, so it runs in the native unit tests.
++//
++// The sensors task reads the MPU6050 (gyro) and the INA219 (battery voltage) and publishes the
++// newest values in this plain struct, through a queue that keeps only the latest one.
++// The gyro rate is handed over RAW (bias not removed): the controller owns the bias, because it
++// owns the calibration (boot, Recalibrate command, GYRO_CAL flag).
++#pragma once
++#include <stdint.h>
++
++namespace ctl {
++
++struct I2cReadings {
++  int16_t gyro_raw_cdps;  // MPU6050 z rate in 0.01 deg/s, counter-clockwise positive, NOT bias-corrected
++  uint32_t gyro_seq;      // counts up with every new gyro sample, so a sample is used only once
++  bool gyro_ok;           // false while the MPU6050 is not answering
++  uint16_t battery_mv;    // INA219 bus voltage in mV, 0 = no valid reading
++};
++
++// MPU6050 raw z-gyro value to 0.01 deg/s. The sensor runs at +/-500 deg/s: 65.5 LSB per deg/s.
++// Rounded, and limited to the range of the int16 the protocol carries (+/-327 deg/s).
++int16_t mpu_raw_to_cdps(int16_t raw);
++
++// INA219 bus-voltage register to millivolts: bits 15..3 hold the voltage in 4 mV steps,
++// bit 0 is the math-overflow flag. `valid` is false when the overflow flag is set.
++uint16_t ina219_bus_to_mv(uint16_t reg, bool& valid);
++
++}  // namespace ctl
+diff --git a/Firmware/IsoCare/src/i2c_sensors.cpp b/Firmware/IsoCare/src/i2c_sensors.cpp
+new file mode 100644
+index 0000000..8f281c7
+--- /dev/null
++++ b/Firmware/IsoCare/src/i2c_sensors.cpp
+@@ -0,0 +1,147 @@
++#include "i2c_sensors.h"
++
++#include <Arduino.h>
++#include <Wire.h>
++
++#include "config.h"
++#include "pins.h"
++
++namespace i2c {
++namespace {
++
++// MPU6050 registers (same settings as the bench sketch 02_mpu6050_raw).
++constexpr uint8_t kMpuSmplrtDiv = 0x19;
++constexpr uint8_t kMpuConfig = 0x1A;
++constexpr uint8_t kMpuGyroConfig = 0x1B;
++constexpr uint8_t kMpuGyroZoutH = 0x47;
++constexpr uint8_t kMpuPwrMgmt1 = 0x6B;
++constexpr uint8_t kMpuWhoAmI = 0x75;
++constexpr uint8_t kMpuWakePllXGyro = 0x01;   // wake up, clock from the X-gyro PLL
++constexpr uint8_t kMpuRange500Dps = 0x08;    // +/-500 deg/s = 65.5 LSB per deg/s
++constexpr uint8_t kMpuDlpf42Hz = 0x03;       // low-pass about 42 Hz
++constexpr uint8_t kMpuRate100Hz = 9;         // 1 kHz / (1 + 9) with the filter on
++
++constexpr uint8_t kInaBusVoltage = 0x02;
++
++ctl::I2cReadings g_r = {0, 0, true, 0};   // the newest values; gyro_ok starts true (see Controller)
++bool g_mpu_ready = false;
++uint8_t g_gyro_fails = 0;
++uint8_t g_batt_fails = 0;
++uint32_t g_next_gyro_ms = 0;
++uint32_t g_next_batt_ms = 0;
++uint32_t g_next_retry_ms = 0;
++
++bool reached(uint32_t now, uint32_t t) { return static_cast<int32_t>(now - t) >= 0; }
++
++bool write_reg(uint8_t addr, uint8_t reg, uint8_t value) {
++  Wire.beginTransmission(addr);
++  Wire.write(reg);
++  Wire.write(value);
++  return Wire.endTransmission() == 0;
++}
++
++bool read_regs(uint8_t addr, uint8_t reg, uint8_t* data, uint8_t length) {
++  Wire.beginTransmission(addr);
++  Wire.write(reg);
++  if (Wire.endTransmission(false) != 0) return false;
++  const uint8_t got = Wire.requestFrom(addr, length, static_cast<uint8_t>(true));
++  if (got != length) {
++    while (Wire.available()) Wire.read();
++    return false;
++  }
++  for (uint8_t i = 0; i < length; ++i) data[i] = static_cast<uint8_t>(Wire.read());
++  return true;
++}
++
++bool mpu_init() {
++  uint8_t who = 0;
++  if (!read_regs(cfg::ADDR_MPU6050, kMpuWhoAmI, &who, 1)) return false;
++  // 0x68 is the real chip; 0x70 and 0x72 are common clones that behave the same.
++  if (who != 0x68 && who != 0x70 && who != 0x72) return false;
++  return write_reg(cfg::ADDR_MPU6050, kMpuPwrMgmt1, kMpuWakePllXGyro) &&
++         write_reg(cfg::ADDR_MPU6050, kMpuGyroConfig, kMpuRange500Dps) &&
++         write_reg(cfg::ADDR_MPU6050, kMpuConfig, kMpuDlpf42Hz) &&
++         write_reg(cfg::ADDR_MPU6050, kMpuSmplrtDiv, kMpuRate100Hz);
++}
++
++bool read_gyro_z(int16_t& raw) {
++  uint8_t b[2];
++  if (!read_regs(cfg::ADDR_MPU6050, kMpuGyroZoutH, b, 2)) return false;
++  raw = static_cast<int16_t>((static_cast<uint16_t>(b[0]) << 8) | b[1]);
++  return true;
++}
++
++bool read_battery_mv(uint16_t& mv) {
++  uint8_t b[2];
++  if (!read_regs(cfg::ADDR_INA219, kInaBusVoltage, b, 2)) return false;
++  bool valid = false;
++  mv = ctl::ina219_bus_to_mv(static_cast<uint16_t>((static_cast<uint16_t>(b[0]) << 8) | b[1]), valid);
++  return valid;
++}
++
++}  // namespace
++
++void begin() {
++  Wire.begin(pins::I2C_SDA, pins::I2C_SCL);
++  Wire.setClock(cfg::I2C_CLOCK_HZ);
++  Wire.setTimeOut(cfg::I2C_TIMEOUT_MS);
++
++  g_mpu_ready = mpu_init();
++  if (!g_mpu_ready) g_r.gyro_ok = false;   // not answering at start-up: say so at once
++
++  const uint32_t now = millis();
++  g_next_gyro_ms = now;
++  g_next_batt_ms = now + cfg::GYRO_SAMPLE_MS / 2;   // keep the two reads out of the same millisecond
++  g_next_retry_ms = now + cfg::I2C_RETRY_MS;
++}
++
++bool poll(uint32_t now_ms, ctl::I2cReadings& out) {
++  bool changed = false;
++
++  if (reached(now_ms, g_next_gyro_ms)) {
++    g_next_gyro_ms += cfg::GYRO_SAMPLE_MS;
++    if (reached(now_ms, g_next_gyro_ms)) g_next_gyro_ms = now_ms + cfg::GYRO_SAMPLE_MS;  // fell behind
++
++    if (g_mpu_ready) {
++      int16_t raw = 0;
++      if (read_gyro_z(raw)) {
++        g_r.gyro_raw_cdps = ctl::mpu_raw_to_cdps(raw);
++        ++g_r.gyro_seq;
++        g_r.gyro_ok = true;
++        g_gyro_fails = 0;
++        changed = true;
++      } else if (++g_gyro_fails >= cfg::I2C_FAIL_LIMIT) {
++        g_mpu_ready = false;                // stop reading, start retrying the set-up
++        g_next_retry_ms = now_ms + cfg::I2C_RETRY_MS;
++        if (g_r.gyro_ok) changed = true;
++        g_r.gyro_ok = false;
++      }
++    } else if (reached(now_ms, g_next_retry_ms)) {
++      g_next_retry_ms = now_ms + cfg::I2C_RETRY_MS;
++      g_mpu_ready = mpu_init();             // gyro_ok turns true again with the first good sample
++      g_gyro_fails = 0;
++    }
++  }
++
++  if (reached(now_ms, g_next_batt_ms)) {
++    g_next_batt_ms += cfg::BATTERY_SAMPLE_MS;
++    if (reached(now_ms, g_next_batt_ms)) g_next_batt_ms = now_ms + cfg::BATTERY_SAMPLE_MS;
++
++    uint16_t mv = 0;
++    if (read_battery_mv(mv)) {
++      g_batt_fails = 0;
++      if (mv != g_r.battery_mv) changed = true;
++      g_r.battery_mv = mv;
++    } else if (++g_batt_fails >= 3) {         // 3 misses in a row = about 0.3 s: no valid reading
++      g_batt_fails = 3;
++      if (g_r.battery_mv != 0) changed = true;
++      g_r.battery_mv = 0;
++    }
++  }
++
++  if (!changed) return false;
++  out = g_r;
++  return true;
++}
++
++}  // namespace i2c
+diff --git a/Firmware/IsoCare/src/i2c_sensors.h b/Firmware/IsoCare/src/i2c_sensors.h
+new file mode 100644
+index 0000000..d7a5f32
+--- /dev/null
++++ b/Firmware/IsoCare/src/i2c_sensors.h
+@@ -0,0 +1,26 @@
++// i2c_sensors.h - the I2C sensors the sensors task owns: MPU6050 (gyro z) and INA219 (battery).
++//
++//   * The MPU6050 runs at 100 Hz internally; poll() reads its z-gyro register every
++//     GYRO_SAMPLE_MS and publishes the RAW rate (bias is the controller's job).
++//   * The INA219 bus voltage is read every BATTERY_SAMPLE_MS. Only the voltage is used:
++//     the shunt current register needs a calibration value and is not read.
++//   * A sensor that fails I2C_FAIL_LIMIT reads in a row is reported as not answering (the gyro
++//     as gyro_ok = false, the battery as 0 mV). A silent MPU6050 is set up again every
++//     I2C_RETRY_MS, so it comes back by itself if it was only a loose wire or a brown-out.
++//
++// Nothing here blocks except the I2C transactions themselves (well under 1 ms each).
++#pragma once
++#include <stdint.h>
++
++#include "i2c_readings.h"
++
++namespace i2c {
++
++// Start the bus and set up the MPU6050. Call it from the sensors task.
++void begin();
++
++// Call often (about every millisecond). Returns true when there is something new to hand over
++// (a new gyro sample, a changed battery value, or a change in whether the gyro is answering).
++bool poll(uint32_t now_ms, ctl::I2cReadings& out);
++
++}  // namespace i2c
+diff --git a/Firmware/IsoCare/src/main.cpp b/Firmware/IsoCare/src/main.cpp
+index e8d71fb..118572f 100644
+--- a/Firmware/IsoCare/src/main.cpp
++++ b/Firmware/IsoCare/src/main.cpp
+@@ -6,12 +6,13 @@
+ // Three tasks, all pinned to core 1 (WiFi lives on core 0):
+ //   control (priority 3, fixed 100 Hz)  owns the Controller: watchdog, commands, data
+ //   comms   (priority 2, about 500 Hz)  owns the link: reads bytes, parses, writes frames
+-//   sensors (priority 1, about 1 kHz)   owns the sensor drivers (ultrasonics for now)
++//   sensors (priority 1, about 1 kHz)   owns the sensor drivers (ultrasonics, MPU6050, INA219)
+ //
+ // Data between them moves ONLY through three queues:
+ //   g_cmd_q    comms   -> control   ctl::Event    (a drive or system command, or "link lost")
+ //   g_tx_q     anything -> comms    ctl::TxFrame  (a finished wire frame to send)
+ //   g_range_q  sensors -> control   ctl::Ranges   (length 1: only the LATEST ranges are kept)
++//   g_i2c_q    sensors -> control   ctl::I2cReadings (length 1: only the LATEST gyro / battery values)
+ #include <Arduino.h>
+ #include <freertos/FreeRTOS.h>
+ #include <freertos/queue.h>
+@@ -26,18 +27,21 @@
+ #include "link.h"
+ #include "message.h"
+ #include "pins.h"
++#include "i2c_sensors.h"
+ #include "ultrasonic.h"
+ 
+ // Queues copy items byte for byte, so the item types must be plain data.
+ static_assert(std::is_trivially_copyable<ctl::Event>::value, "Event must be copyable through a queue");
+ static_assert(std::is_trivially_copyable<ctl::TxFrame>::value, "TxFrame must be copyable through a queue");
+ static_assert(std::is_trivially_copyable<ctl::Ranges>::value, "Ranges must be copyable through a queue");
++static_assert(std::is_trivially_copyable<ctl::I2cReadings>::value, "I2cReadings must be copyable through a queue");
+ 
+ namespace {
+ 
+ QueueHandle_t g_cmd_q = nullptr;
+ QueueHandle_t g_tx_q = nullptr;
+ QueueHandle_t g_range_q = nullptr;
++QueueHandle_t g_i2c_q = nullptr;
+ 
+ ctl::ControllerConfig make_controller_config() {
+   ctl::ControllerConfig c{};
+@@ -47,11 +51,14 @@ ctl::ControllerConfig make_controller_config() {
+   c.status_period_ms = cfg::STATUS_PERIOD_MS;
+   c.gyro_cal_ms = cfg::GYRO_CAL_MS;
+   c.ticks_per_mm = cfg::ENC_COUNTS_PER_WHEEL_REV / (3.14159265f * cfg::WHEEL_DIAMETER_MM);
+-  c.wheelbase_mm = cfg::WHEELBASE_MM;
+   c.fake_range_mm = cfg::RANGE_INVALID_MM;   // until the first real reading: "no echo" (= clear)
+   c.obstacle = {cfg::OBST_SLOW_MM, cfg::OBST_STOP_MM, cfg::OBST_HYST_MM, cfg::SLOW_FORWARD_MMPS,
+                 cfg::OBST_NO_ECHO_RELEASE_MS};
+   c.range_stale_ms = cfg::RANGE_STALE_MS;
++  c.gyro_cal_at_boot = cfg::GYRO_CAL_AT_BOOT;
++  c.gyro_cal_min_samples = cfg::GYRO_CAL_MIN_SAMPLES;
++  c.gyro_cal_max_spread_cdps = cfg::GYRO_CAL_MAX_SPREAD_CDPS;
++  c.i2c_stale_ms = cfg::I2C_STALE_MS;
+   return c;
+ }
+ 
+@@ -86,6 +93,8 @@ void control_task(void*) {
+     // 1b. The newest ultrasonic ranges, if the sensors task has published a new set.
+     ctl::Ranges ranges;
+     if (xQueueReceive(g_range_q, &ranges, 0) == pdTRUE) controller.set_ranges(ranges, now);
++    ctl::I2cReadings i2c_readings;
++    if (xQueueReceive(g_i2c_q, &i2c_readings, 0) == pdTRUE) controller.set_i2c(i2c_readings, now);
+ 
+     // 2. One control cycle.
+     ctl::TxBatch out;
+@@ -116,10 +125,14 @@ void control_task(void*) {
+ // ---------------------------------------------------------------------------
+ void sensors_task(void*) {
+   ultra::begin();   // here, so the echo interrupts are attached from this task
++  i2c::begin();
+   ctl::Ranges ranges;
++  ctl::I2cReadings i2c_readings;
+   for (;;) {
+     // A finished echo (or a timeout) replaces whatever ranges were waiting in the queue.
+     if (ultra::poll(micros(), ranges)) xQueueOverwrite(g_range_q, &ranges);
++    // A new gyro sample or battery reading replaces whatever I2C readings were waiting.
++    if (i2c::poll(millis(), i2c_readings)) xQueueOverwrite(g_i2c_q, &i2c_readings);
+     vTaskDelay(pdMS_TO_TICKS(1));
+   }
+ }
+@@ -217,6 +230,7 @@ void setup() {
+   g_cmd_q = xQueueCreate(cfg::CMD_QUEUE_LEN, sizeof(ctl::Event));
+   g_tx_q = xQueueCreate(cfg::TX_QUEUE_LEN, sizeof(ctl::TxFrame));
+   g_range_q = xQueueCreate(cfg::RANGE_QUEUE_LEN, sizeof(ctl::Ranges));
++  g_i2c_q = xQueueCreate(cfg::I2C_QUEUE_LEN, sizeof(ctl::I2cReadings));
+ 
+   xTaskCreatePinnedToCore(control_task, "control", cfg::TASK_STACK_BYTES, nullptr, cfg::PRIO_CONTROL,
+                           nullptr, 1);
+diff --git a/Firmware/IsoCare/test/test_control/test_control.cpp b/Firmware/IsoCare/test/test_control/test_control.cpp
+index 3d99800..e845220 100644
+--- a/Firmware/IsoCare/test/test_control/test_control.cpp
++++ b/Firmware/IsoCare/test/test_control/test_control.cpp
+@@ -32,9 +32,12 @@ static ControllerConfig test_config() {
+   c.status_period_ms = 500;
+   c.gyro_cal_ms = 2000;
+   c.ticks_per_mm = 10.0f;
+-  c.wheelbase_mm = 200.0f;
+   c.fake_range_mm = 1500;
+   c.obstacle = ObstacleConfig{400, 150, 30, 100, 0};   // no-echo hold off by default; see real_config()
++  c.gyro_cal_at_boot = false;            // off by default; see imu_config()
++  c.gyro_cal_min_samples = 20;
++  c.gyro_cal_max_spread_cdps = 300;
++  c.i2c_stale_ms = 0;                    // off by default; see imu_config()
+   return c;
+ }
+ 
+@@ -110,6 +113,20 @@ struct Harness {
+       now += 10;
+     }
+   }
++  // I2C readings as the sensors task would hand them over (one new gyro sample every 10 ms).
++  I2cReadings i2c{0, 0, true, 0};
++  // Steps every 10 ms for `ms`: each step publishes a new raw gyro sample, alternating between
++  // `raw_a` and `raw_b` (the same value twice = a steady rate), and re-sends the heartbeat every 50 ms.
++  void run_i2c(uint32_t ms, int16_t raw_a, int16_t raw_b, bool heartbeat = true, int16_t l = 0, int16_t r = 0) {
++    for (uint32_t t = 0; t < ms; t += 10) {
++      i2c.gyro_raw_cdps = ((t / 10) % 2 == 0) ? raw_a : raw_b;
++      ++i2c.gyro_seq;
++      ctl.set_i2c(i2c, now);
++      if (heartbeat && t % 50 == 0) send(drive(l, r));
++      step();
++      now += 10;
++    }
++  }
+   // Like run(), and the sensors task also hands over `ranges` every 50 ms (the real one does it every ~15 ms).
+   void run_with_ranges(uint32_t ms, const Ranges& ranges, bool heartbeat = false, int16_t l = 0, int16_t r = 0) {
+     for (uint32_t t = 0; t < ms; t += 10) {
+@@ -121,6 +138,14 @@ struct Harness {
+   }
+ };
+ 
++// Gyro tests: stale-I2C check on (0.5 s), calibration at boot as chosen.
++static ControllerConfig imu_config(bool cal_at_boot) {
++  ControllerConfig c = test_config();
++  c.gyro_cal_at_boot = cal_at_boot;
++  c.i2c_stale_ms = 500;
++  return c;
++}
++
+ // The real timing: no-echo hold 3 s, silent sensors 2 s.
+ static ControllerConfig real_config() {
+   ControllerConfig c = test_config();
+@@ -306,21 +331,6 @@ void test_link_lost_stops_motors_at_once() {
+   TEST_ASSERT_EQUAL_INT32(frozen, h.last_sensor.left_ticks);
+ }
+ 
+-void test_fake_gyro_sign_and_scale() {
+-  Harness h(0);
+-  h.run(100, true, -200, 200);      // right faster than left: counter-clockwise, positive
+-  // omega = 400 / 200 = 2 rad/s = 114.59 deg/s = 11459 in units of 0.01 deg/s
+-  TEST_ASSERT_INT16_WITHIN(1, 11459, h.last_sensor.gyro_z_cdps);
+-
+-  Harness g(0);
+-  g.run(100, true, 200, -200);
+-  TEST_ASSERT_INT16_WITHIN(1, -11459, g.last_sensor.gyro_z_cdps);
+-
+-  Harness s(0);
+-  s.run(100, true, 150, 150);       // straight: no rotation
+-  TEST_ASSERT_EQUAL_INT16(0, s.last_sensor.gyro_z_cdps);
+-}
+-
+ void test_fake_ranges_report_the_configured_distance() {
+   Harness h(0);
+   h.step();
+@@ -425,7 +435,6 @@ void test_stop_zone_still_allows_reverse_and_turning_on_the_spot() {
+   Harness t(0);
+   t.ctl.set_ranges(front_at(100), t.now);
+   t.run(500, true, -100, 100);                                         // spin on the spot
+-  TEST_ASSERT_TRUE(t.last_sensor.gyro_z_cdps > 0);
+   TEST_ASSERT_EQUAL_INT16(-100, t.ctl.left_out_mmps());
+   TEST_ASSERT_EQUAL_INT16(100, t.ctl.right_out_mmps());
+ }
+@@ -552,6 +561,154 @@ void test_watchdog_still_stops_motors_in_the_clear() {
+   TEST_ASSERT_BITS_HIGH(sf::kWatchdog, h.last_status.flags);
+ }
+ 
++// ------------------------------------------------- gyro, IMU fault, battery
++
++void test_gyro_rate_passes_through_when_there_is_no_bias() {
++  Harness h(0, imu_config(false));
++  h.run_i2c(100, 1234, 1234);
++  TEST_ASSERT_EQUAL_INT16(1234, h.last_sensor.gyro_z_cdps);
++  TEST_ASSERT_EQUAL_INT32(0, h.ctl.gyro_bias_cdps());
++}
++
++void test_gyro_calibration_runs_at_boot_when_switched_on() {
++  Harness h(0, imu_config(true));
++  h.step();
++  TEST_ASSERT_BITS_HIGH(sf::kGyroCal, h.last_status.flags);            // GYRO_CAL from the first STATUS on
++  h.run_i2c(1000, 30, 30);
++  TEST_ASSERT_BITS_HIGH(sf::kGyroCal, h.ctl.flags());
++  h.run_i2c(1100, 30, 30);                                             // past 2 s
++  TEST_ASSERT_BITS_LOW(sf::kGyroCal, h.ctl.flags());
++  TEST_ASSERT_EQUAL_INT32(30, h.ctl.gyro_bias_cdps());
++}
++
++void test_no_calibration_at_boot_when_switched_off() {
++  Harness h(0, imu_config(false));
++  h.run_i2c(100, 30, 30);
++  TEST_ASSERT_BITS_LOW(sf::kGyroCal, h.ctl.flags());
++}
++
++void test_gyro_output_has_the_bias_taken_off() {
++  Harness h(0, imu_config(true));
++  h.run_i2c(2100, 30, 30);                                             // bias 30
++  h.run_i2c(100, 130, 130);
++  TEST_ASSERT_EQUAL_INT16(100, h.last_sensor.gyro_z_cdps);
++  h.run_i2c(100, 30, 30);
++  TEST_ASSERT_EQUAL_INT16(0, h.last_sensor.gyro_z_cdps);
++  h.run_i2c(100, -70, -70);
++  TEST_ASSERT_EQUAL_INT16(-100, h.last_sensor.gyro_z_cdps);
++}
++
++void test_bias_is_the_average_of_a_noisy_window() {
++  Harness h(0, imu_config(true));
++  h.run_i2c(2100, 20, 40);
++  TEST_ASSERT_EQUAL_INT32(30, h.ctl.gyro_bias_cdps());
++}
++
++void test_negative_bias_is_rounded_and_removed() {
++  Harness h(0, imu_config(true));
++  h.run_i2c(2100, -45, -45);
++  TEST_ASSERT_EQUAL_INT32(-45, h.ctl.gyro_bias_cdps());
++  h.run_i2c(100, 0, 0);
++  TEST_ASSERT_EQUAL_INT16(45, h.last_sensor.gyro_z_cdps);
++}
++
++void test_a_moving_robot_makes_the_calibration_start_over() {
++  Harness h(0, imu_config(true));
++  h.run_i2c(2000, -500, 500);                                          // shaking for the whole first window
++  h.run_i2c(1000, 30, 30);                                             // quiet from the restart on
++  TEST_ASSERT_BITS_HIGH(sf::kGyroCal, h.ctl.flags());                  // still calibrating: no bias accepted
++  TEST_ASSERT_EQUAL_INT32(0, h.ctl.gyro_bias_cdps());
++  h.run_i2c(1100, 30, 30);                                             // a full quiet window now
++  TEST_ASSERT_BITS_LOW(sf::kGyroCal, h.ctl.flags());
++  TEST_ASSERT_EQUAL_INT32(30, h.ctl.gyro_bias_cdps());
++}
++
++void test_a_missing_gyro_ends_the_calibration_without_a_bias() {
++  Harness h(0, imu_config(true));
++  h.run(2100, true, 0, 0);                                             // no I2C readings at all
++  TEST_ASSERT_BITS_LOW(sf::kGyroCal, h.ctl.flags());
++  TEST_ASSERT_EQUAL_INT32(0, h.ctl.gyro_bias_cdps());
++  TEST_ASSERT_BITS_HIGH(sf::kImuFault, h.ctl.flags());
++}
++
++void test_samples_from_a_faulty_gyro_do_not_count_for_the_bias() {
++  Harness h(0, imu_config(true));
++  h.i2c.gyro_ok = false;
++  h.run_i2c(2100, 999, 999);
++  TEST_ASSERT_EQUAL_INT32(0, h.ctl.gyro_bias_cdps());
++  TEST_ASSERT_BITS_LOW(sf::kGyroCal, h.ctl.flags());
++}
++
++void test_recalibrate_command_measures_a_new_bias() {
++  Harness h(0, imu_config(false));
++  h.run_i2c(100, 50, 50);
++  h.send(system_cmd(proto::SystemCommand::RecalibrateGyro));
++  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::Ok);
++  h.run_i2c(100, 70, 70);
++  TEST_ASSERT_BITS_HIGH(sf::kGyroCal, h.ctl.flags());
++  h.run_i2c(2000, 70, 70);
++  TEST_ASSERT_BITS_LOW(sf::kGyroCal, h.ctl.flags());
++  TEST_ASSERT_EQUAL_INT32(70, h.ctl.gyro_bias_cdps());
++  TEST_ASSERT_EQUAL_INT16(0, h.last_sensor.gyro_z_cdps);
++}
++
++void test_gyro_not_answering_sets_imu_fault_and_zero_rate() {
++  Harness h(0, imu_config(false));
++  h.run_i2c(100, 500, 500);
++  TEST_ASSERT_BITS_LOW(sf::kImuFault, h.last_status.flags);
++  const int before = h.status_count;
++  h.i2c.gyro_ok = false;
++  h.run_i2c(30, 500, 500);
++  TEST_ASSERT_TRUE(h.ctl.imu_fault());
++  TEST_ASSERT_BITS_HIGH(sf::kImuFault, h.last_status.flags);
++  TEST_ASSERT_TRUE(h.status_count > before);                           // STATUS goes out at once
++  TEST_ASSERT_EQUAL_INT16(0, h.last_sensor.gyro_z_cdps);
++  h.i2c.gyro_ok = true;
++  h.run_i2c(30, 500, 500);
++  TEST_ASSERT_FALSE(h.ctl.imu_fault());
++  TEST_ASSERT_EQUAL_INT16(500, h.last_sensor.gyro_z_cdps);
++}
++
++void test_no_i2c_readings_for_500_ms_is_an_imu_fault() {
++  Harness h(0, imu_config(false));
++  h.run_i2c(100, 100, 100);
++  h.run(490, true, 0, 0);                                              // last reading at 90 ms; silent until 580 ms = 490 ms
++  TEST_ASSERT_FALSE(h.ctl.imu_fault());
++  h.run(20, true, 0, 0);                                               // 590 ms = 500 ms of silence
++  TEST_ASSERT_TRUE(h.ctl.imu_fault());
++  TEST_ASSERT_EQUAL_INT16(0, h.last_sensor.gyro_z_cdps);
++  h.run_i2c(30, 100, 100);
++  TEST_ASSERT_FALSE(h.ctl.imu_fault());
++}
++
++void test_imu_fault_does_not_stop_the_robot() {
++  Harness h(0, imu_config(false));
++  h.i2c.gyro_ok = false;
++  h.run_i2c(100, 0, 0, true, 200, 200);
++  TEST_ASSERT_TRUE(h.ctl.imu_fault());
++  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_out_mmps());                 // the Pi falls back to the wheels for heading
++}
++
++void test_battery_voltage_goes_into_status() {
++  Harness h(0, imu_config(false));
++  h.i2c.battery_mv = 12340;
++  h.run_i2c(600, 0, 0);                                                // a STATUS repeat happens within 500 ms
++  TEST_ASSERT_EQUAL_UINT16(12340, h.last_status.battery_mv);
++  h.i2c.battery_mv = 11900;
++  h.run_i2c(600, 0, 0);
++  TEST_ASSERT_EQUAL_UINT16(11900, h.last_status.battery_mv);
++}
++
++void test_battery_is_zero_when_there_is_no_reading_or_the_readings_stop() {
++  Harness h(0, imu_config(false));
++  h.run(600, true, 0, 0);
++  TEST_ASSERT_EQUAL_UINT16(0, h.last_status.battery_mv);               // nothing received yet
++  h.i2c.battery_mv = 12340;
++  h.run_i2c(100, 0, 0);
++  h.run(700, true, 0, 0);                                              // the I2C readings stop
++  TEST_ASSERT_EQUAL_UINT16(0, h.last_status.battery_mv);
++}
++
+ int main(int, char**) {
+   UNITY_BEGIN();
+   RUN_TEST(test_dispatch_valid_drive_gives_event_and_no_ack);
+@@ -570,12 +727,26 @@ int main(int, char**) {
+   RUN_TEST(test_next_valid_drive_clears_watchdog_and_motion_resumes);
+   RUN_TEST(test_watchdog_runs_from_boot_when_no_command_ever_arrives);
+   RUN_TEST(test_link_lost_stops_motors_at_once);
+-  RUN_TEST(test_fake_gyro_sign_and_scale);
+   RUN_TEST(test_fake_ranges_report_the_configured_distance);
+   RUN_TEST(test_status_repeats_at_2_hz_when_nothing_changes);
+   RUN_TEST(test_gyro_recalibration_flow);
+   RUN_TEST(test_clear_fault_and_soft_reset);
+   RUN_TEST(test_events_with_kind_none_do_nothing);
++  RUN_TEST(test_gyro_rate_passes_through_when_there_is_no_bias);
++  RUN_TEST(test_gyro_calibration_runs_at_boot_when_switched_on);
++  RUN_TEST(test_no_calibration_at_boot_when_switched_off);
++  RUN_TEST(test_gyro_output_has_the_bias_taken_off);
++  RUN_TEST(test_bias_is_the_average_of_a_noisy_window);
++  RUN_TEST(test_negative_bias_is_rounded_and_removed);
++  RUN_TEST(test_a_moving_robot_makes_the_calibration_start_over);
++  RUN_TEST(test_a_missing_gyro_ends_the_calibration_without_a_bias);
++  RUN_TEST(test_samples_from_a_faulty_gyro_do_not_count_for_the_bias);
++  RUN_TEST(test_recalibrate_command_measures_a_new_bias);
++  RUN_TEST(test_gyro_not_answering_sets_imu_fault_and_zero_rate);
++  RUN_TEST(test_no_i2c_readings_for_500_ms_is_an_imu_fault);
++  RUN_TEST(test_imu_fault_does_not_stop_the_robot);
++  RUN_TEST(test_battery_voltage_goes_into_status);
++  RUN_TEST(test_battery_is_zero_when_there_is_no_reading_or_the_readings_stop);
+   RUN_TEST(test_real_ranges_replace_the_initial_ones);
+   RUN_TEST(test_slow_zone_limits_forward_speed_and_sets_the_flag);
+   RUN_TEST(test_stop_zone_blocks_forward_and_sets_the_flag_at_once);
+diff --git a/Firmware/IsoCare/test/test_i2c_readings/test_i2c_readings.cpp b/Firmware/IsoCare/test/test_i2c_readings/test_i2c_readings.cpp
+new file mode 100644
+index 0000000..a0b60ef
+--- /dev/null
++++ b/Firmware/IsoCare/test/test_i2c_readings/test_i2c_readings.cpp
+@@ -0,0 +1,60 @@
++// Unit tests for lib/controller/i2c_readings (sensor unit conversions). Run with: pio test -e native
++#include <unity.h>
++
++#include "i2c_readings.h"
++
++using namespace ctl;
++
++void setUp() {}
++void tearDown() {}
++
++void test_gyro_raw_converts_at_65_5_lsb_per_dps() {
++  TEST_ASSERT_EQUAL_INT16(0, mpu_raw_to_cdps(0));
++  TEST_ASSERT_EQUAL_INT16(1000, mpu_raw_to_cdps(655));      // 10.00 deg/s
++  TEST_ASSERT_EQUAL_INT16(-1000, mpu_raw_to_cdps(-655));
++  TEST_ASSERT_EQUAL_INT16(10000, mpu_raw_to_cdps(6550));    // 100 deg/s
++}
++
++void test_gyro_conversion_rounds_to_nearest() {
++  TEST_ASSERT_EQUAL_INT16(2, mpu_raw_to_cdps(1));           // 1.53 -> 2
++  TEST_ASSERT_EQUAL_INT16(-2, mpu_raw_to_cdps(-1));
++  TEST_ASSERT_EQUAL_INT16(5, mpu_raw_to_cdps(3));           // 4.58 -> 5
++}
++
++void test_gyro_conversion_is_limited_to_the_int16_the_protocol_carries() {
++  TEST_ASSERT_EQUAL_INT16(32767, mpu_raw_to_cdps(32767));   // 500 deg/s does not fit in 0.01 deg/s as int16
++  TEST_ASSERT_EQUAL_INT16(-32767, mpu_raw_to_cdps(-32768));
++}
++
++void test_battery_register_is_in_4_mv_steps() {
++  bool valid = false;
++  TEST_ASSERT_EQUAL_UINT16(12000, ina219_bus_to_mv(3000u << 3, valid));   // 3000 x 4 mV
++  TEST_ASSERT_TRUE(valid);
++  TEST_ASSERT_EQUAL_UINT16(12000, ina219_bus_to_mv((3000u << 3) | 0x2, valid));  // CNVR bit set (normal)
++  TEST_ASSERT_TRUE(valid);
++  TEST_ASSERT_EQUAL_UINT16(12600, ina219_bus_to_mv(3150u << 3, valid));   // a full 3S pack
++}
++
++void test_battery_overflow_flag_means_no_valid_reading() {
++  bool valid = true;
++  TEST_ASSERT_EQUAL_UINT16(0, ina219_bus_to_mv((3000u << 3) | 0x1, valid));
++  TEST_ASSERT_FALSE(valid);
++}
++
++void test_battery_register_edge_values() {
++  bool valid = false;
++  TEST_ASSERT_EQUAL_UINT16(0, ina219_bus_to_mv(0, valid));
++  TEST_ASSERT_TRUE(valid);
++  TEST_ASSERT_EQUAL_UINT16(32764, ina219_bus_to_mv(0xFFF8, valid));   // top of the register (8191 x 4 mV), no flags
++}
++
++int main(int, char**) {
++  UNITY_BEGIN();
++  RUN_TEST(test_gyro_raw_converts_at_65_5_lsb_per_dps);
++  RUN_TEST(test_gyro_conversion_rounds_to_nearest);
++  RUN_TEST(test_gyro_conversion_is_limited_to_the_int16_the_protocol_carries);
++  RUN_TEST(test_battery_register_is_in_4_mv_steps);
++  RUN_TEST(test_battery_overflow_flag_means_no_valid_reading);
++  RUN_TEST(test_battery_register_edge_values);
++  return UNITY_END();
++}

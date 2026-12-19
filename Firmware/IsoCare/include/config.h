@@ -44,6 +44,15 @@ constexpr float ENC_COUNTS_PER_WHEEL_REV = 2000.0f;  // TODO(calibrate): unknown
 // --- Motor PWM (L298N) ---
 constexpr uint32_t MOTOR_PWM_HZ = 5000;          // TODO(calibrate): the L298N dislikes 20 kHz; compare heat/linearity
 constexpr uint8_t MOTOR_PWM_BITS = 10;           // 0..1023
+// Open-loop speed -> duty (no encoders yet). All of these need tuning on the real robot.
+constexpr uint16_t MOTOR_MIN_DUTY = 250;         // TODO(calibrate): duty at which a wheel just starts to turn on the floor
+constexpr uint16_t MOTOR_MAX_DUTY = 650;         // TODO(calibrate): duty that gives MAX_WHEEL_SPEED_MMPS
+constexpr uint16_t MOTOR_RAMP_STEP = 34;         // duty rise per 10 ms control cycle: 0 to full in about 0.3 s
+constexpr uint8_t MOTOR_TRIM_LEFT_PCT = 100;     // TODO(calibrate): scale one side down if the robot drifts to that side
+constexpr uint8_t MOTOR_TRIM_RIGHT_PCT = 100;
+constexpr bool MOTOR_LEFT_INVERT = false;        // set true if "forward" turns that wheel backwards (wiring)
+constexpr bool MOTOR_RIGHT_INVERT = false;
+constexpr uint32_t MOTOR_FAILSAFE_MS = 200;      // control task silent this long: another task switches the motors off
 
 // --- Servos / drawers ---
 constexpr uint8_t DRAWER_COUNT = 3;              // set to 2 if only two drawers are built
@@ -66,23 +75,28 @@ constexpr uint16_t RANGE_INVALID_MM = 0xFFFF;    // [protocol]
 constexpr uint32_t I2C_CLOCK_HZ = 100000;        // start at 100 kHz
 constexpr uint16_t I2C_TIMEOUT_MS = 20;          // a hung device must not stall the bus forever
 constexpr uint8_t ADDR_MPU6050 = 0x68;           // AD0 tied to GND
-constexpr uint8_t ADDR_MAX30102 = 0x57;
+constexpr uint8_t ADDR_INA219 = 0x40;            // battery voltage (A0, A1 to GND). MAX30102 / MAX30205 are not used
 constexpr uint8_t ADDR_MLX90614 = 0x5A;
-constexpr uint8_t ADDR_MAX30205 = 0x48;
 
-// --- Battery sense (divider 100k top / 27k bottom) ---
-constexpr float BATT_DIV_TOP_OHM = 100000.0f;
-constexpr float BATT_DIV_BOTTOM_OHM = 27000.0f;
-constexpr uint16_t BATT_LOW_MV = 10500;          // TODO(calibrate): decide the warning level (3S pack)
+// --- I2C sensors task timing ---
+constexpr uint32_t GYRO_SAMPLE_MS = 10;          // MPU6050 read at 100 Hz (its own output rate)
+constexpr uint32_t BATTERY_SAMPLE_MS = 100;      // INA219 read at 10 Hz
+constexpr uint8_t I2C_FAIL_LIMIT = 5;            // this many failed reads in a row: sensor "not answering"
+constexpr uint32_t I2C_RETRY_MS = 500;           // while the MPU6050 is not answering, try to set it up again this often
+constexpr uint32_t I2C_STALE_MS = 500;           // no I2C readings at all for this long: IMU_FAULT
 
-// --- Skeleton phase: values for the FAKE data (removed as real drivers arrive) ---
+// --- Gyro calibration ---
 constexpr uint32_t GYRO_CAL_MS = 2000;           // protocol.md: robot stationary for about 2 s
-constexpr float WHEELBASE_MM = 200.0f;           // TODO(calibrate): only used for the fake gyro rate
+constexpr bool GYRO_CAL_AT_BOOT = true;          // THE SWITCH: calibrate at every power-up (robot must be still for the
+                                                 // first 2 s). Set false to calibrate only on the Recalibrate command.
+constexpr uint16_t GYRO_CAL_MIN_SAMPLES = 20;    // fewer samples in the window (2 s = about 200): no new bias
+constexpr uint16_t GYRO_CAL_MAX_SPREAD_CDPS = 300;  // TODO(calibrate): spread above 3 deg/s means the robot moved
 
 // --- Queues between the tasks ---
 constexpr uint8_t CMD_QUEUE_LEN = 8;             // comms -> control: events
 constexpr uint8_t TX_QUEUE_LEN = 16;             // control/comms -> comms: frames to send
 constexpr uint8_t RANGE_QUEUE_LEN = 1;           // sensors -> control: ONLY the latest ranges (overwrite)
+constexpr uint8_t I2C_QUEUE_LEN = 1;             // sensors -> control: ONLY the latest I2C readings (overwrite)
 
 // --- FreeRTOS tasks (stack sizes are in bytes on ESP32) ---
 constexpr uint32_t TASK_STACK_BYTES = 4096;      // TODO(calibrate): check high-water marks during bring-up

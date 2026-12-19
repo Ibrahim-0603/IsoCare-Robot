@@ -3,8 +3,9 @@
 // What it does today:
 //   * keeps the latest wheel command and enforces the drive watchdog
 //   * answers SYSTEM_CMD (with the ACK status that depends on its state)
-//   * produces FAKE sensor data: ticks integrated from the commanded speed and a gyro
-//     rate derived from the wheel difference
+//   * produces FAKE encoder ticks, integrated from the commanded speed
+//   * reports the REAL gyro rate (bias removed here, see gyro calibration) and the battery voltage
+//     handed over by the sensors task
 //   * reports the REAL ultrasonic ranges handed over by the sensors task, and applies the
 //     obstacle rule (slow / stop forward motion) to the wheel speeds
 //   * decides WHEN to emit SENSOR_DATA (50 Hz) and STATUS (on change + 2 Hz)
@@ -20,6 +21,7 @@
 
 #include "dispatcher.h"
 #include "frame.h"
+#include "i2c_readings.h"
 #include "message.h"
 #include "obstacle.h"
 
@@ -56,10 +58,13 @@ struct ControllerConfig {
   uint32_t status_period_ms;  // STATUS repeat period (500 = 2 Hz)
   uint32_t gyro_cal_ms;       // how long a gyro recalibration takes
   float ticks_per_mm;         // fake encoder scale
-  float wheelbase_mm;         // for the fake gyro rate
   uint16_t fake_range_mm;     // what the ranges read until the first real set arrives
   ObstacleConfig obstacle;    // slow / stop distances, hysteresis, slowed speed, no-echo hold
   uint32_t range_stale_ms;    // no new ranges for this long = sensors silent: stop + RANGE_FAULT (0 = check off)
+  bool gyro_cal_at_boot;      // start a gyro calibration at power-up (robot must be still for gyro_cal_ms)
+  uint16_t gyro_cal_min_samples;      // fewer samples than this: the calibration ends without a new bias
+  uint16_t gyro_cal_max_spread_cdps;  // samples spread wider than this: the robot moved, start over
+  uint32_t i2c_stale_ms;      // no new I2C readings for this long: IMU_FAULT, battery unknown (0 = check off)
 };
 
 class Controller {
@@ -94,8 +99,18 @@ class Controller {
   // True while the sensors task has been silent for too long (forward motion is blocked).
   bool range_fault() const { return range_fault_; }
 
+  // Store the latest I2C readings (gyro rate, battery voltage) from the sensors task.
+  void set_i2c(const I2cReadings& r, uint32_t now_ms) {
+    i2c_ = r;
+    last_i2c_ms_ = now_ms;
+  }
+  bool imu_fault() const { return imu_fault_; }
+  int32_t gyro_bias_cdps() const { return gyro_bias_cdps_; }
+
  private:
   void apply_system(proto::SystemCommand cmd, uint32_t now_ms, TxBatch& out);
+  void start_gyro_cal(uint32_t now_ms);
+  void update_gyro_cal(uint32_t now_ms);
 
   ControllerConfig c_;
   int16_t left_cmd_;
@@ -120,6 +135,14 @@ class Controller {
   ObstacleState obst_;
   int16_t left_out_;
   int16_t right_out_;
+  I2cReadings i2c_;
+  uint32_t last_i2c_ms_;        // when the last I2C readings arrived (or boot)
+  bool imu_fault_;              // gyro not answering, or the I2C readings stopped arriving
+  int32_t gyro_bias_cdps_;      // subtracted from the raw gyro rate
+  int64_t cal_sum_;             // calibration in progress: sum of raw samples,
+  uint32_t cal_n_;              //   their count,
+  int16_t cal_min_, cal_max_;   //   and their extremes
+  uint32_t cal_last_seq_;       //   last gyro sample already counted
 };
 
 }  // namespace ctl

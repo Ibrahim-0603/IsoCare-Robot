@@ -18,9 +18,6 @@ inline int16_t clamp_speed(int16_t v, int16_t limit) {
   return v;
 }
 
-constexpr double kPi = 3.14159265358979323846;
-constexpr double kRadPerSecToCentiDegPerSec = 180.0 / kPi * 100.0;
-
 }  // namespace
 
 Controller::Controller(const ControllerConfig& cfg, uint32_t boot_ms)
@@ -46,7 +43,18 @@ Controller::Controller(const ControllerConfig& cfg, uint32_t boot_ms)
       no_echo_since_ms_(0),
       obst_(ObstacleState::Clear),
       left_out_(0),
-      right_out_(0) {}
+      right_out_(0),
+      i2c_{0, 0, true, 0},      // "gyro ok" until told otherwise, so boot does not flash IMU_FAULT
+      last_i2c_ms_(boot_ms),    // like the watchdog: silence counts from boot
+      imu_fault_(false),
+      gyro_bias_cdps_(0),
+      cal_sum_(0),
+      cal_n_(0),
+      cal_min_(0),
+      cal_max_(0),
+      cal_last_seq_(0) {
+  if (c_.gyro_cal_at_boot) start_gyro_cal(boot_ms);
+}
 
 uint16_t Controller::flags() const {
   uint16_t f = 0;
@@ -55,6 +63,7 @@ uint16_t Controller::flags() const {
   if (obst_ == ObstacleState::Slow) f |= proto::status_flag::kObstSlow;
   if (obst_ == ObstacleState::Stop) f |= proto::status_flag::kObstStop;
   if (range_fault_) f |= proto::status_flag::kRangeFault;
+  if (imu_fault_) f |= proto::status_flag::kImuFault;
   return f;
 }
 
@@ -91,8 +100,7 @@ void Controller::apply_system(proto::SystemCommand cmd, uint32_t now_ms, TxBatch
       if (gyro_cal_) {
         status = proto::AckStatus::Busy;  // already running
       } else {
-        gyro_cal_ = true;
-        gyro_cal_end_ms_ = now_ms + c_.gyro_cal_ms;
+        start_gyro_cal(now_ms);
       }
       break;
     case proto::SystemCommand::ClearFault:
@@ -112,7 +120,13 @@ void Controller::step(uint32_t now_ms, TxBatch& out) {
   if (!watchdog_ && static_cast<uint32_t>(now_ms - last_drive_ms_) >= c_.watchdog_ms) {
     watchdog_ = true;
   }
-  if (gyro_cal_ && reached(now_ms, gyro_cal_end_ms_)) gyro_cal_ = false;
+
+  // I2C sensors: the gyro is faulty when it does not answer, or when no I2C readings arrive at all.
+  // The gyro calibration runs on the raw samples (see update_gyro_cal).
+  const bool i2c_stale =
+      c_.i2c_stale_ms != 0 && static_cast<uint32_t>(now_ms - last_i2c_ms_) >= c_.i2c_stale_ms;
+  imu_fault_ = i2c_stale || !i2c_.gyro_ok;
+  update_gyro_cal(now_ms);
 
   // Sensors silent: no new ranges for range_stale_ms. The last reading is trusted until then;
   // after that the robot cannot see, so forward motion is blocked and RANGE_FAULT is set.
@@ -152,15 +166,13 @@ void Controller::step(uint32_t now_ms, TxBatch& out) {
     m.right_ticks = static_cast<int32_t>(lround(right_acc_));
     m.t_ms = now_ms;
 
-    // FAKE gyro: yaw rate from the wheel difference. Positive = counter-clockwise,
-    // so the right wheel running faster than the left gives a positive rate.
-    double gyro = 0.0;
-    if (c_.wheelbase_mm > 0.0f) {
-      gyro = (right - left) / static_cast<double>(c_.wheelbase_mm) * kRadPerSecToCentiDegPerSec;
-    }
-    if (gyro > 32767.0) gyro = 32767.0;
-    if (gyro < -32768.0) gyro = -32768.0;
-    m.gyro_z_cdps = static_cast<int16_t>(lround(gyro));
+    // Real gyro: raw rate minus the calibrated bias. While the IMU is faulty the rate is 0 and
+    // IMU_FAULT is set, so the Pi falls back to the wheel difference for heading.
+    int32_t gyro = 0;
+    if (!imu_fault_) gyro = static_cast<int32_t>(i2c_.gyro_raw_cdps) - gyro_bias_cdps_;
+    if (gyro > 32767) gyro = 32767;
+    if (gyro < -32768) gyro = -32768;
+    m.gyro_z_cdps = static_cast<int16_t>(gyro);
 
     // Silent sensors: do not pass the old distances on as if they were current.
     m.range_front_mm = range_fault_ ? kRangeInvalid : ranges_.front_mm;
@@ -177,11 +189,51 @@ void Controller::step(uint32_t now_ms, TxBatch& out) {
   // STATUS: immediately on any change, plus every status_period_ms.
   const uint16_t f = flags();
   if (!status_sent_ || f != last_status_flags_ || reached(now_ms, next_status_ms_)) {
-    out.add(proto::Status{f, 0});  // battery_mv 0 = "no voltage sensing yet"
+    out.add(proto::Status{f, i2c_stale ? static_cast<uint16_t>(0) : i2c_.battery_mv});  // 0 = no valid reading
     status_sent_ = true;
     last_status_flags_ = f;
     next_status_ms_ = now_ms + c_.status_period_ms;
   }
+}
+
+// Start a gyro calibration: forget any samples gathered so far and begin a new window.
+void Controller::start_gyro_cal(uint32_t now_ms) {
+  gyro_cal_ = true;
+  gyro_cal_end_ms_ = now_ms + c_.gyro_cal_ms;
+  cal_sum_ = 0;
+  cal_n_ = 0;
+  cal_min_ = INT16_MAX;
+  cal_max_ = INT16_MIN;
+  cal_last_seq_ = i2c_.gyro_seq;  // samples from before this moment do not count
+}
+
+// While calibrating, average every new raw gyro sample once. At the end of the window:
+//   * too few samples (the gyro is missing or silent): finish without a new bias
+//   * samples too spread out (the robot was moving): start the window again, GYRO_CAL stays set
+//   * otherwise: the average is the new bias
+void Controller::update_gyro_cal(uint32_t now_ms) {
+  if (!gyro_cal_) return;
+
+  if (!imu_fault_ && i2c_.gyro_seq != cal_last_seq_) {
+    cal_last_seq_ = i2c_.gyro_seq;
+    cal_sum_ += i2c_.gyro_raw_cdps;
+    ++cal_n_;
+    if (i2c_.gyro_raw_cdps < cal_min_) cal_min_ = i2c_.gyro_raw_cdps;
+    if (i2c_.gyro_raw_cdps > cal_max_) cal_max_ = i2c_.gyro_raw_cdps;
+  }
+  if (!reached(now_ms, gyro_cal_end_ms_)) return;
+
+  if (cal_n_ < c_.gyro_cal_min_samples) {
+    gyro_cal_ = false;
+    return;
+  }
+  if (static_cast<int32_t>(cal_max_) - cal_min_ > c_.gyro_cal_max_spread_cdps) {
+    start_gyro_cal(now_ms);
+    return;
+  }
+  const int64_t n = static_cast<int64_t>(cal_n_);
+  gyro_bias_cdps_ = static_cast<int32_t>((cal_sum_ >= 0 ? cal_sum_ + n / 2 : cal_sum_ - n / 2) / n);
+  gyro_cal_ = false;
 }
 
 }  // namespace ctl

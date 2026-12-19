@@ -32,9 +32,12 @@ static ControllerConfig test_config() {
   c.status_period_ms = 500;
   c.gyro_cal_ms = 2000;
   c.ticks_per_mm = 10.0f;
-  c.wheelbase_mm = 200.0f;
   c.fake_range_mm = 1500;
   c.obstacle = ObstacleConfig{400, 150, 30, 100, 0};   // no-echo hold off by default; see real_config()
+  c.gyro_cal_at_boot = false;            // off by default; see imu_config()
+  c.gyro_cal_min_samples = 20;
+  c.gyro_cal_max_spread_cdps = 300;
+  c.i2c_stale_ms = 0;                    // off by default; see imu_config()
   return c;
 }
 
@@ -110,6 +113,20 @@ struct Harness {
       now += 10;
     }
   }
+  // I2C readings as the sensors task would hand them over (one new gyro sample every 10 ms).
+  I2cReadings i2c{0, 0, true, 0};
+  // Steps every 10 ms for `ms`: each step publishes a new raw gyro sample, alternating between
+  // `raw_a` and `raw_b` (the same value twice = a steady rate), and re-sends the heartbeat every 50 ms.
+  void run_i2c(uint32_t ms, int16_t raw_a, int16_t raw_b, bool heartbeat = true, int16_t l = 0, int16_t r = 0) {
+    for (uint32_t t = 0; t < ms; t += 10) {
+      i2c.gyro_raw_cdps = ((t / 10) % 2 == 0) ? raw_a : raw_b;
+      ++i2c.gyro_seq;
+      ctl.set_i2c(i2c, now);
+      if (heartbeat && t % 50 == 0) send(drive(l, r));
+      step();
+      now += 10;
+    }
+  }
   // Like run(), and the sensors task also hands over `ranges` every 50 ms (the real one does it every ~15 ms).
   void run_with_ranges(uint32_t ms, const Ranges& ranges, bool heartbeat = false, int16_t l = 0, int16_t r = 0) {
     for (uint32_t t = 0; t < ms; t += 10) {
@@ -120,6 +137,14 @@ struct Harness {
     }
   }
 };
+
+// Gyro tests: stale-I2C check on (0.5 s), calibration at boot as chosen.
+static ControllerConfig imu_config(bool cal_at_boot) {
+  ControllerConfig c = test_config();
+  c.gyro_cal_at_boot = cal_at_boot;
+  c.i2c_stale_ms = 500;
+  return c;
+}
 
 // The real timing: no-echo hold 3 s, silent sensors 2 s.
 static ControllerConfig real_config() {
@@ -306,21 +331,6 @@ void test_link_lost_stops_motors_at_once() {
   TEST_ASSERT_EQUAL_INT32(frozen, h.last_sensor.left_ticks);
 }
 
-void test_fake_gyro_sign_and_scale() {
-  Harness h(0);
-  h.run(100, true, -200, 200);      // right faster than left: counter-clockwise, positive
-  // omega = 400 / 200 = 2 rad/s = 114.59 deg/s = 11459 in units of 0.01 deg/s
-  TEST_ASSERT_INT16_WITHIN(1, 11459, h.last_sensor.gyro_z_cdps);
-
-  Harness g(0);
-  g.run(100, true, 200, -200);
-  TEST_ASSERT_INT16_WITHIN(1, -11459, g.last_sensor.gyro_z_cdps);
-
-  Harness s(0);
-  s.run(100, true, 150, 150);       // straight: no rotation
-  TEST_ASSERT_EQUAL_INT16(0, s.last_sensor.gyro_z_cdps);
-}
-
 void test_fake_ranges_report_the_configured_distance() {
   Harness h(0);
   h.step();
@@ -425,7 +435,6 @@ void test_stop_zone_still_allows_reverse_and_turning_on_the_spot() {
   Harness t(0);
   t.ctl.set_ranges(front_at(100), t.now);
   t.run(500, true, -100, 100);                                         // spin on the spot
-  TEST_ASSERT_TRUE(t.last_sensor.gyro_z_cdps > 0);
   TEST_ASSERT_EQUAL_INT16(-100, t.ctl.left_out_mmps());
   TEST_ASSERT_EQUAL_INT16(100, t.ctl.right_out_mmps());
 }
@@ -552,6 +561,154 @@ void test_watchdog_still_stops_motors_in_the_clear() {
   TEST_ASSERT_BITS_HIGH(sf::kWatchdog, h.last_status.flags);
 }
 
+// ------------------------------------------------- gyro, IMU fault, battery
+
+void test_gyro_rate_passes_through_when_there_is_no_bias() {
+  Harness h(0, imu_config(false));
+  h.run_i2c(100, 1234, 1234);
+  TEST_ASSERT_EQUAL_INT16(1234, h.last_sensor.gyro_z_cdps);
+  TEST_ASSERT_EQUAL_INT32(0, h.ctl.gyro_bias_cdps());
+}
+
+void test_gyro_calibration_runs_at_boot_when_switched_on() {
+  Harness h(0, imu_config(true));
+  h.step();
+  TEST_ASSERT_BITS_HIGH(sf::kGyroCal, h.last_status.flags);            // GYRO_CAL from the first STATUS on
+  h.run_i2c(1000, 30, 30);
+  TEST_ASSERT_BITS_HIGH(sf::kGyroCal, h.ctl.flags());
+  h.run_i2c(1100, 30, 30);                                             // past 2 s
+  TEST_ASSERT_BITS_LOW(sf::kGyroCal, h.ctl.flags());
+  TEST_ASSERT_EQUAL_INT32(30, h.ctl.gyro_bias_cdps());
+}
+
+void test_no_calibration_at_boot_when_switched_off() {
+  Harness h(0, imu_config(false));
+  h.run_i2c(100, 30, 30);
+  TEST_ASSERT_BITS_LOW(sf::kGyroCal, h.ctl.flags());
+}
+
+void test_gyro_output_has_the_bias_taken_off() {
+  Harness h(0, imu_config(true));
+  h.run_i2c(2100, 30, 30);                                             // bias 30
+  h.run_i2c(100, 130, 130);
+  TEST_ASSERT_EQUAL_INT16(100, h.last_sensor.gyro_z_cdps);
+  h.run_i2c(100, 30, 30);
+  TEST_ASSERT_EQUAL_INT16(0, h.last_sensor.gyro_z_cdps);
+  h.run_i2c(100, -70, -70);
+  TEST_ASSERT_EQUAL_INT16(-100, h.last_sensor.gyro_z_cdps);
+}
+
+void test_bias_is_the_average_of_a_noisy_window() {
+  Harness h(0, imu_config(true));
+  h.run_i2c(2100, 20, 40);
+  TEST_ASSERT_EQUAL_INT32(30, h.ctl.gyro_bias_cdps());
+}
+
+void test_negative_bias_is_rounded_and_removed() {
+  Harness h(0, imu_config(true));
+  h.run_i2c(2100, -45, -45);
+  TEST_ASSERT_EQUAL_INT32(-45, h.ctl.gyro_bias_cdps());
+  h.run_i2c(100, 0, 0);
+  TEST_ASSERT_EQUAL_INT16(45, h.last_sensor.gyro_z_cdps);
+}
+
+void test_a_moving_robot_makes_the_calibration_start_over() {
+  Harness h(0, imu_config(true));
+  h.run_i2c(2000, -500, 500);                                          // shaking for the whole first window
+  h.run_i2c(1000, 30, 30);                                             // quiet from the restart on
+  TEST_ASSERT_BITS_HIGH(sf::kGyroCal, h.ctl.flags());                  // still calibrating: no bias accepted
+  TEST_ASSERT_EQUAL_INT32(0, h.ctl.gyro_bias_cdps());
+  h.run_i2c(1100, 30, 30);                                             // a full quiet window now
+  TEST_ASSERT_BITS_LOW(sf::kGyroCal, h.ctl.flags());
+  TEST_ASSERT_EQUAL_INT32(30, h.ctl.gyro_bias_cdps());
+}
+
+void test_a_missing_gyro_ends_the_calibration_without_a_bias() {
+  Harness h(0, imu_config(true));
+  h.run(2100, true, 0, 0);                                             // no I2C readings at all
+  TEST_ASSERT_BITS_LOW(sf::kGyroCal, h.ctl.flags());
+  TEST_ASSERT_EQUAL_INT32(0, h.ctl.gyro_bias_cdps());
+  TEST_ASSERT_BITS_HIGH(sf::kImuFault, h.ctl.flags());
+}
+
+void test_samples_from_a_faulty_gyro_do_not_count_for_the_bias() {
+  Harness h(0, imu_config(true));
+  h.i2c.gyro_ok = false;
+  h.run_i2c(2100, 999, 999);
+  TEST_ASSERT_EQUAL_INT32(0, h.ctl.gyro_bias_cdps());
+  TEST_ASSERT_BITS_LOW(sf::kGyroCal, h.ctl.flags());
+}
+
+void test_recalibrate_command_measures_a_new_bias() {
+  Harness h(0, imu_config(false));
+  h.run_i2c(100, 50, 50);
+  h.send(system_cmd(proto::SystemCommand::RecalibrateGyro));
+  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::Ok);
+  h.run_i2c(100, 70, 70);
+  TEST_ASSERT_BITS_HIGH(sf::kGyroCal, h.ctl.flags());
+  h.run_i2c(2000, 70, 70);
+  TEST_ASSERT_BITS_LOW(sf::kGyroCal, h.ctl.flags());
+  TEST_ASSERT_EQUAL_INT32(70, h.ctl.gyro_bias_cdps());
+  TEST_ASSERT_EQUAL_INT16(0, h.last_sensor.gyro_z_cdps);
+}
+
+void test_gyro_not_answering_sets_imu_fault_and_zero_rate() {
+  Harness h(0, imu_config(false));
+  h.run_i2c(100, 500, 500);
+  TEST_ASSERT_BITS_LOW(sf::kImuFault, h.last_status.flags);
+  const int before = h.status_count;
+  h.i2c.gyro_ok = false;
+  h.run_i2c(30, 500, 500);
+  TEST_ASSERT_TRUE(h.ctl.imu_fault());
+  TEST_ASSERT_BITS_HIGH(sf::kImuFault, h.last_status.flags);
+  TEST_ASSERT_TRUE(h.status_count > before);                           // STATUS goes out at once
+  TEST_ASSERT_EQUAL_INT16(0, h.last_sensor.gyro_z_cdps);
+  h.i2c.gyro_ok = true;
+  h.run_i2c(30, 500, 500);
+  TEST_ASSERT_FALSE(h.ctl.imu_fault());
+  TEST_ASSERT_EQUAL_INT16(500, h.last_sensor.gyro_z_cdps);
+}
+
+void test_no_i2c_readings_for_500_ms_is_an_imu_fault() {
+  Harness h(0, imu_config(false));
+  h.run_i2c(100, 100, 100);
+  h.run(490, true, 0, 0);                                              // last reading at 90 ms; silent until 580 ms = 490 ms
+  TEST_ASSERT_FALSE(h.ctl.imu_fault());
+  h.run(20, true, 0, 0);                                               // 590 ms = 500 ms of silence
+  TEST_ASSERT_TRUE(h.ctl.imu_fault());
+  TEST_ASSERT_EQUAL_INT16(0, h.last_sensor.gyro_z_cdps);
+  h.run_i2c(30, 100, 100);
+  TEST_ASSERT_FALSE(h.ctl.imu_fault());
+}
+
+void test_imu_fault_does_not_stop_the_robot() {
+  Harness h(0, imu_config(false));
+  h.i2c.gyro_ok = false;
+  h.run_i2c(100, 0, 0, true, 200, 200);
+  TEST_ASSERT_TRUE(h.ctl.imu_fault());
+  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_out_mmps());                 // the Pi falls back to the wheels for heading
+}
+
+void test_battery_voltage_goes_into_status() {
+  Harness h(0, imu_config(false));
+  h.i2c.battery_mv = 12340;
+  h.run_i2c(600, 0, 0);                                                // a STATUS repeat happens within 500 ms
+  TEST_ASSERT_EQUAL_UINT16(12340, h.last_status.battery_mv);
+  h.i2c.battery_mv = 11900;
+  h.run_i2c(600, 0, 0);
+  TEST_ASSERT_EQUAL_UINT16(11900, h.last_status.battery_mv);
+}
+
+void test_battery_is_zero_when_there_is_no_reading_or_the_readings_stop() {
+  Harness h(0, imu_config(false));
+  h.run(600, true, 0, 0);
+  TEST_ASSERT_EQUAL_UINT16(0, h.last_status.battery_mv);               // nothing received yet
+  h.i2c.battery_mv = 12340;
+  h.run_i2c(100, 0, 0);
+  h.run(700, true, 0, 0);                                              // the I2C readings stop
+  TEST_ASSERT_EQUAL_UINT16(0, h.last_status.battery_mv);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_dispatch_valid_drive_gives_event_and_no_ack);
@@ -570,12 +727,26 @@ int main(int, char**) {
   RUN_TEST(test_next_valid_drive_clears_watchdog_and_motion_resumes);
   RUN_TEST(test_watchdog_runs_from_boot_when_no_command_ever_arrives);
   RUN_TEST(test_link_lost_stops_motors_at_once);
-  RUN_TEST(test_fake_gyro_sign_and_scale);
   RUN_TEST(test_fake_ranges_report_the_configured_distance);
   RUN_TEST(test_status_repeats_at_2_hz_when_nothing_changes);
   RUN_TEST(test_gyro_recalibration_flow);
   RUN_TEST(test_clear_fault_and_soft_reset);
   RUN_TEST(test_events_with_kind_none_do_nothing);
+  RUN_TEST(test_gyro_rate_passes_through_when_there_is_no_bias);
+  RUN_TEST(test_gyro_calibration_runs_at_boot_when_switched_on);
+  RUN_TEST(test_no_calibration_at_boot_when_switched_off);
+  RUN_TEST(test_gyro_output_has_the_bias_taken_off);
+  RUN_TEST(test_bias_is_the_average_of_a_noisy_window);
+  RUN_TEST(test_negative_bias_is_rounded_and_removed);
+  RUN_TEST(test_a_moving_robot_makes_the_calibration_start_over);
+  RUN_TEST(test_a_missing_gyro_ends_the_calibration_without_a_bias);
+  RUN_TEST(test_samples_from_a_faulty_gyro_do_not_count_for_the_bias);
+  RUN_TEST(test_recalibrate_command_measures_a_new_bias);
+  RUN_TEST(test_gyro_not_answering_sets_imu_fault_and_zero_rate);
+  RUN_TEST(test_no_i2c_readings_for_500_ms_is_an_imu_fault);
+  RUN_TEST(test_imu_fault_does_not_stop_the_robot);
+  RUN_TEST(test_battery_voltage_goes_into_status);
+  RUN_TEST(test_battery_is_zero_when_there_is_no_reading_or_the_readings_stop);
   RUN_TEST(test_real_ranges_replace_the_initial_ones);
   RUN_TEST(test_slow_zone_limits_forward_speed_and_sets_the_flag);
   RUN_TEST(test_stop_zone_blocks_forward_and_sets_the_flag_at_once);

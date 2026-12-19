@@ -4,14 +4,16 @@
 // this board instead of fake_esp32.py. Real drivers replace the fake parts one at a time.
 //
 // Three tasks, all pinned to core 1 (WiFi lives on core 0):
-//   control (priority 3, fixed 100 Hz)  owns the Controller: watchdog, commands, data
+//   control (priority 3, fixed 100 Hz)  owns the Controller: watchdog, commands, data; drives the motors
 //   comms   (priority 2, about 500 Hz)  owns the link: reads bytes, parses, writes frames
-//   sensors (priority 1, about 1 kHz)   owns the sensor drivers (ultrasonics for now)
+//   sensors (priority 1, about 1 kHz)   owns the sensor drivers (ultrasonics, MPU6050, INA219) and
+//                                       the motor failsafe (a second pair of eyes on the control task)
 //
 // Data between them moves ONLY through three queues:
 //   g_cmd_q    comms   -> control   ctl::Event    (a drive or system command, or "link lost")
 //   g_tx_q     anything -> comms    ctl::TxFrame  (a finished wire frame to send)
 //   g_range_q  sensors -> control   ctl::Ranges   (length 1: only the LATEST ranges are kept)
+//   g_i2c_q    sensors -> control   ctl::I2cReadings (length 1: only the LATEST gyro / battery values)
 #include <Arduino.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -26,18 +28,22 @@
 #include "link.h"
 #include "message.h"
 #include "pins.h"
+#include "i2c_sensors.h"
+#include "motor.h"
 #include "ultrasonic.h"
 
 // Queues copy items byte for byte, so the item types must be plain data.
 static_assert(std::is_trivially_copyable<ctl::Event>::value, "Event must be copyable through a queue");
 static_assert(std::is_trivially_copyable<ctl::TxFrame>::value, "TxFrame must be copyable through a queue");
 static_assert(std::is_trivially_copyable<ctl::Ranges>::value, "Ranges must be copyable through a queue");
+static_assert(std::is_trivially_copyable<ctl::I2cReadings>::value, "I2cReadings must be copyable through a queue");
 
 namespace {
 
 QueueHandle_t g_cmd_q = nullptr;
 QueueHandle_t g_tx_q = nullptr;
 QueueHandle_t g_range_q = nullptr;
+QueueHandle_t g_i2c_q = nullptr;
 
 ctl::ControllerConfig make_controller_config() {
   ctl::ControllerConfig c{};
@@ -47,11 +53,14 @@ ctl::ControllerConfig make_controller_config() {
   c.status_period_ms = cfg::STATUS_PERIOD_MS;
   c.gyro_cal_ms = cfg::GYRO_CAL_MS;
   c.ticks_per_mm = cfg::ENC_COUNTS_PER_WHEEL_REV / (3.14159265f * cfg::WHEEL_DIAMETER_MM);
-  c.wheelbase_mm = cfg::WHEELBASE_MM;
   c.fake_range_mm = cfg::RANGE_INVALID_MM;   // until the first real reading: "no echo" (= clear)
   c.obstacle = {cfg::OBST_SLOW_MM, cfg::OBST_STOP_MM, cfg::OBST_HYST_MM, cfg::SLOW_FORWARD_MMPS,
                 cfg::OBST_NO_ECHO_RELEASE_MS};
   c.range_stale_ms = cfg::RANGE_STALE_MS;
+  c.gyro_cal_at_boot = cfg::GYRO_CAL_AT_BOOT;
+  c.gyro_cal_min_samples = cfg::GYRO_CAL_MIN_SAMPLES;
+  c.gyro_cal_max_spread_cdps = cfg::GYRO_CAL_MAX_SPREAD_CDPS;
+  c.i2c_stale_ms = cfg::I2C_STALE_MS;
   return c;
 }
 
@@ -86,11 +95,16 @@ void control_task(void*) {
     // 1b. The newest ultrasonic ranges, if the sensors task has published a new set.
     ctl::Ranges ranges;
     if (xQueueReceive(g_range_q, &ranges, 0) == pdTRUE) controller.set_ranges(ranges, now);
+    ctl::I2cReadings i2c_readings;
+    if (xQueueReceive(g_i2c_q, &i2c_readings, 0) == pdTRUE) controller.set_i2c(i2c_readings, now);
 
     // 2. One control cycle.
     ctl::TxBatch out;
     controller.step(now, out);
     queue_batch(out);
+
+    // 2b. The wheel speeds the controller settled on (watchdog and obstacle rule applied) go to the motors.
+    motor::set_speeds(controller.left_out_mmps(), controller.right_out_mmps(), now);
 
     // 3. A SoftReset was acknowledged: let the ACK leave, then reboot.
     if (controller.reboot_requested()) {
@@ -116,10 +130,16 @@ void control_task(void*) {
 // ---------------------------------------------------------------------------
 void sensors_task(void*) {
   ultra::begin();   // here, so the echo interrupts are attached from this task
+  i2c::begin();
   ctl::Ranges ranges;
+  ctl::I2cReadings i2c_readings;
   for (;;) {
     // A finished echo (or a timeout) replaces whatever ranges were waiting in the queue.
     if (ultra::poll(micros(), ranges)) xQueueOverwrite(g_range_q, &ranges);
+    // A new gyro sample or battery reading replaces whatever I2C readings were waiting.
+    if (i2c::poll(millis(), i2c_readings)) xQueueOverwrite(g_i2c_q, &i2c_readings);
+    // If the control task ever hangs, the motors must not keep running on their last duty.
+    motor::failsafe_check(millis());
     vTaskDelay(pdMS_TO_TICKS(1));
   }
 }
@@ -214,9 +234,12 @@ void setup() {
 #endif
   transport().begin();            // in the USB build this starts the protocol UART
 
+  if (!motor::begin()) DBG("motor: PWM setup failed, the motors stay off\n");
+
   g_cmd_q = xQueueCreate(cfg::CMD_QUEUE_LEN, sizeof(ctl::Event));
   g_tx_q = xQueueCreate(cfg::TX_QUEUE_LEN, sizeof(ctl::TxFrame));
   g_range_q = xQueueCreate(cfg::RANGE_QUEUE_LEN, sizeof(ctl::Ranges));
+  g_i2c_q = xQueueCreate(cfg::I2C_QUEUE_LEN, sizeof(ctl::I2cReadings));
 
   xTaskCreatePinnedToCore(control_task, "control", cfg::TASK_STACK_BYTES, nullptr, cfg::PRIO_CONTROL,
                           nullptr, 1);

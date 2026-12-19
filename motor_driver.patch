@@ -1,0 +1,504 @@
+diff --git a/Firmware/IsoCare/include/config.h b/Firmware/IsoCare/include/config.h
+index 3b849e6..73c7c25 100644
+--- a/Firmware/IsoCare/include/config.h
++++ b/Firmware/IsoCare/include/config.h
+@@ -44,6 +44,15 @@ constexpr float ENC_COUNTS_PER_WHEEL_REV = 2000.0f;  // TODO(calibrate): unknown
+ // --- Motor PWM (L298N) ---
+ constexpr uint32_t MOTOR_PWM_HZ = 5000;          // TODO(calibrate): the L298N dislikes 20 kHz; compare heat/linearity
+ constexpr uint8_t MOTOR_PWM_BITS = 10;           // 0..1023
++// Open-loop speed -> duty (no encoders yet). All of these need tuning on the real robot.
++constexpr uint16_t MOTOR_MIN_DUTY = 250;         // TODO(calibrate): duty at which a wheel just starts to turn on the floor
++constexpr uint16_t MOTOR_MAX_DUTY = 650;         // TODO(calibrate): duty that gives MAX_WHEEL_SPEED_MMPS
++constexpr uint16_t MOTOR_RAMP_STEP = 34;         // duty rise per 10 ms control cycle: 0 to full in about 0.3 s
++constexpr uint8_t MOTOR_TRIM_LEFT_PCT = 100;     // TODO(calibrate): scale one side down if the robot drifts to that side
++constexpr uint8_t MOTOR_TRIM_RIGHT_PCT = 100;
++constexpr bool MOTOR_LEFT_INVERT = false;        // set true if "forward" turns that wheel backwards (wiring)
++constexpr bool MOTOR_RIGHT_INVERT = false;
++constexpr uint32_t MOTOR_FAILSAFE_MS = 200;      // control task silent this long: another task switches the motors off
+ 
+ // --- Servos / drawers ---
+ constexpr uint8_t DRAWER_COUNT = 3;              // set to 2 if only two drawers are built
+diff --git a/Firmware/IsoCare/lib/controller/motor_map.cpp b/Firmware/IsoCare/lib/controller/motor_map.cpp
+new file mode 100644
+index 0000000..c0781b7
+--- /dev/null
++++ b/Firmware/IsoCare/lib/controller/motor_map.cpp
+@@ -0,0 +1,46 @@
++#include "motor_map.h"
++
++namespace ctl {
++namespace {
++
++int32_t abs32(int32_t v) { return v < 0 ? -v : v; }
++
++}  // namespace
++
++int16_t speed_to_duty(int16_t mmps, const MotorConfig& cfg) {
++  if (mmps == 0 || cfg.max_speed_mmps <= 0) return 0;
++
++  int32_t speed = abs32(mmps);
++  if (speed > cfg.max_speed_mmps) speed = cfg.max_speed_mmps;
++
++  // min_duty at the lowest speeds, max_duty at max_speed_mmps, a straight line in between.
++  const int32_t span = static_cast<int32_t>(cfg.max_duty) - cfg.min_duty;
++  int32_t duty = cfg.min_duty + (span * speed + cfg.max_speed_mmps / 2) / cfg.max_speed_mmps;
++
++  duty = (duty * cfg.trim_pct + 50) / 100;
++  if (duty > cfg.full_duty) duty = cfg.full_duty;
++  return static_cast<int16_t>(mmps < 0 ? -duty : duty);
++}
++
++int16_t ramp_duty(int16_t current, int16_t target, const MotorConfig& cfg) {
++  if (target == 0) return 0;                                            // stopping is immediate
++  if (current != 0 && ((current < 0) != (target < 0))) return 0;        // reversing: stop first
++
++  const int32_t cur = abs32(current);
++  const int32_t want = abs32(target);
++  if (want <= cur) return target;                                       // slowing down is immediate
++  if (cfg.ramp_step == 0) return target;                                // no limit configured
++
++  int32_t next = (cur == 0) ? cfg.min_duty : cur + cfg.ramp_step;       // from standstill: start at min_duty
++  if (next > want) next = want;
++  return static_cast<int16_t>(target < 0 ? -next : next);
++}
++
++PinDuty to_pin_duty(int16_t duty, bool invert) {
++  const uint16_t mag = static_cast<uint16_t>(abs32(duty));
++  const bool forward = (duty > 0) != invert;
++  if (duty == 0) return PinDuty{0, 0};
++  return forward ? PinDuty{mag, 0} : PinDuty{0, mag};
++}
++
++}  // namespace ctl
+diff --git a/Firmware/IsoCare/lib/controller/motor_map.h b/Firmware/IsoCare/lib/controller/motor_map.h
+new file mode 100644
+index 0000000..b4e2f0c
+--- /dev/null
++++ b/Firmware/IsoCare/lib/controller/motor_map.h
+@@ -0,0 +1,45 @@
++// motor_map.h - from a wheel speed (mm/s) to PWM duty on the two L298N inputs of one motor.
++//
++// Pure logic, no Arduino headers, so it runs in the native unit tests.
++//
++// This is OPEN LOOP: no encoder is read, so the speed -> duty table is a feed-forward guess
++// that has to be tuned on the real robot (see the TODO(calibrate) values in config.h).
++// When the encoders arrive, a speed loop can sit in front of speed_to_duty().
++//
++// One motor uses two L298N inputs: PWM on the "forward" input and the other input LOW drives
++// forward, the other way round drives in reverse. With both inputs LOW (and the ENA/ENB
++// jumpers on) the L298N brakes, which is what we want at zero.
++#pragma once
++#include <stdint.h>
++
++namespace ctl {
++
++struct MotorConfig {
++  int16_t max_speed_mmps;  // the speed that maps to max_duty (the overall speed cap)
++  uint16_t min_duty;       // duty at which the motor just starts to turn under load; any speed > 0 gets at least this
++  uint16_t max_duty;       // duty for max_speed_mmps
++  uint16_t ramp_step;      // how much the duty may rise per control cycle (0 = no limit)
++  uint8_t trim_pct;        // this motor's duty scale in percent (100 = none); evens out two unequal motors
++  uint16_t full_duty;      // the PWM full scale, e.g. 1023 for 10 bits: nothing is ever sent above it
++};
++
++// Signed duty for a wheel speed: 0 for 0, otherwise min_duty..max_duty in the direction of the sign,
++// then scaled by trim_pct and limited to full_duty. Speeds above max_speed_mmps are limited to it.
++int16_t speed_to_duty(int16_t mmps, const MotorConfig& cfg);
++
++// One step of the acceleration limit: the duty to use now when the wanted duty is `target`.
++//   * stopping is never delayed (target 0 gives 0)
++//   * slowing down is never delayed
++//   * a change of direction goes through zero first: the motor is stopped for one cycle
++//   * speeding up is limited to ramp_step per cycle; from standstill it starts at min_duty
++int16_t ramp_duty(int16_t current, int16_t target, const MotorConfig& cfg);
++
++// The two input duties for a signed duty. `invert` swaps forward and reverse, for a motor
++// that was wired the other way round.
++struct PinDuty {
++  uint16_t forward;   // PWM duty for the "forward" input
++  uint16_t reverse;   // PWM duty for the "reverse" input
++};
++PinDuty to_pin_duty(int16_t duty, bool invert);
++
++}  // namespace ctl
+diff --git a/Firmware/IsoCare/src/main.cpp b/Firmware/IsoCare/src/main.cpp
+index 118572f..799f05c 100644
+--- a/Firmware/IsoCare/src/main.cpp
++++ b/Firmware/IsoCare/src/main.cpp
+@@ -4,9 +4,10 @@
+ // this board instead of fake_esp32.py. Real drivers replace the fake parts one at a time.
+ //
+ // Three tasks, all pinned to core 1 (WiFi lives on core 0):
+-//   control (priority 3, fixed 100 Hz)  owns the Controller: watchdog, commands, data
++//   control (priority 3, fixed 100 Hz)  owns the Controller: watchdog, commands, data; drives the motors
+ //   comms   (priority 2, about 500 Hz)  owns the link: reads bytes, parses, writes frames
+-//   sensors (priority 1, about 1 kHz)   owns the sensor drivers (ultrasonics, MPU6050, INA219)
++//   sensors (priority 1, about 1 kHz)   owns the sensor drivers (ultrasonics, MPU6050, INA219) and
++//                                       the motor failsafe (a second pair of eyes on the control task)
+ //
+ // Data between them moves ONLY through three queues:
+ //   g_cmd_q    comms   -> control   ctl::Event    (a drive or system command, or "link lost")
+@@ -28,6 +29,7 @@
+ #include "message.h"
+ #include "pins.h"
+ #include "i2c_sensors.h"
++#include "motor.h"
+ #include "ultrasonic.h"
+ 
+ // Queues copy items byte for byte, so the item types must be plain data.
+@@ -101,6 +103,9 @@ void control_task(void*) {
+     controller.step(now, out);
+     queue_batch(out);
+ 
++    // 2b. The wheel speeds the controller settled on (watchdog and obstacle rule applied) go to the motors.
++    motor::set_speeds(controller.left_out_mmps(), controller.right_out_mmps(), now);
++
+     // 3. A SoftReset was acknowledged: let the ACK leave, then reboot.
+     if (controller.reboot_requested()) {
+       for (int i = 0; i < 40 && uxQueueMessagesWaiting(g_tx_q) > 0; ++i) {
+@@ -133,6 +138,8 @@ void sensors_task(void*) {
+     if (ultra::poll(micros(), ranges)) xQueueOverwrite(g_range_q, &ranges);
+     // A new gyro sample or battery reading replaces whatever I2C readings were waiting.
+     if (i2c::poll(millis(), i2c_readings)) xQueueOverwrite(g_i2c_q, &i2c_readings);
++    // If the control task ever hangs, the motors must not keep running on their last duty.
++    motor::failsafe_check(millis());
+     vTaskDelay(pdMS_TO_TICKS(1));
+   }
+ }
+@@ -227,6 +234,8 @@ void setup() {
+ #endif
+   transport().begin();            // in the USB build this starts the protocol UART
+ 
++  if (!motor::begin()) DBG("motor: PWM setup failed, the motors stay off\n");
++
+   g_cmd_q = xQueueCreate(cfg::CMD_QUEUE_LEN, sizeof(ctl::Event));
+   g_tx_q = xQueueCreate(cfg::TX_QUEUE_LEN, sizeof(ctl::TxFrame));
+   g_range_q = xQueueCreate(cfg::RANGE_QUEUE_LEN, sizeof(ctl::Ranges));
+diff --git a/Firmware/IsoCare/src/motor.cpp b/Firmware/IsoCare/src/motor.cpp
+new file mode 100644
+index 0000000..dbf936b
+--- /dev/null
++++ b/Firmware/IsoCare/src/motor.cpp
+@@ -0,0 +1,97 @@
++#include "motor.h"
++
++#include <Arduino.h>
++
++#include "config.h"
++#include "motor_map.h"
++#include "pins.h"
++
++static_assert(cfg::MOTOR_MIN_DUTY <= cfg::MOTOR_MAX_DUTY, "motor min duty must not exceed max duty");
++static_assert(cfg::MOTOR_MAX_DUTY < (1u << cfg::MOTOR_PWM_BITS), "motor max duty must fit the PWM resolution");
++
++namespace motor {
++namespace {
++
++struct Channel {
++  uint8_t pin_forward;
++  uint8_t pin_reverse;
++  bool invert;
++  ctl::MotorConfig map;
++  int16_t duty;   // what is on the pins right now (after the ramp), signed
++};
++
++ctl::MotorConfig make_map(uint8_t trim_pct) {
++  ctl::MotorConfig m{};
++  m.max_speed_mmps = cfg::MAX_WHEEL_SPEED_MMPS;
++  m.min_duty = cfg::MOTOR_MIN_DUTY;
++  m.max_duty = cfg::MOTOR_MAX_DUTY;
++  m.ramp_step = cfg::MOTOR_RAMP_STEP;
++  m.trim_pct = trim_pct;
++  m.full_duty = (1u << cfg::MOTOR_PWM_BITS) - 1u;
++  return m;
++}
++
++Channel g_left = {pins::MOT_L_IN1, pins::MOT_L_IN2, cfg::MOTOR_LEFT_INVERT, make_map(cfg::MOTOR_TRIM_LEFT_PCT), 0};
++Channel g_right = {pins::MOT_R_IN3, pins::MOT_R_IN4, cfg::MOTOR_RIGHT_INVERT, make_map(cfg::MOTOR_TRIM_RIGHT_PCT), 0};
++
++bool g_ready = false;                  // the PWM is attached; until then nothing is ever written
++volatile uint32_t g_last_set_ms = 0;   // written by the control task, read by the failsafe
++volatile bool g_failsafe_tripped = false;
++
++void write_channel(const Channel& c) {
++  const ctl::PinDuty d = ctl::to_pin_duty(c.duty, c.invert);
++  ledcWrite(c.pin_forward, d.forward);
++  ledcWrite(c.pin_reverse, d.reverse);
++}
++
++void run_channel(Channel& c, int16_t mmps) {
++  const int16_t target = ctl::speed_to_duty(mmps, c.map);
++  c.duty = ctl::ramp_duty(c.duty, target, c.map);
++  write_channel(c);
++}
++
++}  // namespace
++
++bool begin() {
++  const uint8_t pin_list[] = {g_left.pin_forward, g_left.pin_reverse, g_right.pin_forward, g_right.pin_reverse};
++  bool ok = true;
++  for (uint8_t p : pin_list) {
++    digitalWrite(p, LOW);
++    ok = ledcAttach(p, cfg::MOTOR_PWM_HZ, cfg::MOTOR_PWM_BITS) && ok;
++    if (ok) ledcWrite(p, 0);
++  }
++  if (!ok) {
++    // Could not set up the PWM: keep the pins as plain LOW outputs. The motors stay off.
++    for (uint8_t p : pin_list) {
++      pinMode(p, OUTPUT);
++      digitalWrite(p, LOW);
++    }
++    return false;
++  }
++  g_last_set_ms = millis();
++  g_ready = true;
++  return true;
++}
++
++void set_speeds(int16_t left_mmps, int16_t right_mmps, uint32_t now_ms) {
++  if (!g_ready) return;
++  if (g_failsafe_tripped) {   // the failsafe switched the motors off: start again from standstill
++    g_left.duty = 0;
++    g_right.duty = 0;
++    g_failsafe_tripped = false;
++  }
++  g_last_set_ms = now_ms;
++  run_channel(g_left, left_mmps);
++  run_channel(g_right, right_mmps);
++}
++
++void failsafe_check(uint32_t now_ms) {
++  if (!g_ready || g_failsafe_tripped) return;
++  if (static_cast<uint32_t>(now_ms - g_last_set_ms) < cfg::MOTOR_FAILSAFE_MS) return;
++  // Only the PWM pins are touched here: the control task's own state is reset by set_speeds().
++  const uint8_t pin_list[] = {g_left.pin_forward, g_left.pin_reverse, g_right.pin_forward, g_right.pin_reverse};
++  for (uint8_t p : pin_list) ledcWrite(p, 0);
++  g_failsafe_tripped = true;
++}
++
++}  // namespace motor
+diff --git a/Firmware/IsoCare/src/motor.h b/Firmware/IsoCare/src/motor.h
+new file mode 100644
+index 0000000..0468438
+--- /dev/null
++++ b/Firmware/IsoCare/src/motor.h
+@@ -0,0 +1,24 @@
++// motor.h - the two L298N channels: PWM on the four IN pins (ENA/ENB jumpers stay on).
++//
++//   * set_speeds() is called by the control task every cycle with the speeds the controller
++//     decided on (after the watchdog and the obstacle rule). It maps them to duty (open loop),
++//     applies the acceleration limit and writes the PWM.
++//   * failsafe_check() is called by ANOTHER task (the sensors task). If set_speeds() has not been
++//     called for MOTOR_FAILSAFE_MS (the control task hung or died), it switches the motors off, so
++//     a software crash can never leave the wheels running on their last duty.
++#pragma once
++#include <stdint.h>
++
++namespace motor {
++
++// Attach the PWM to the four IN pins, all at duty 0 (brake). Returns false if the PWM could not
++// be set up; the pins are then left as plain LOW outputs and the motors stay off.
++bool begin();
++
++// Control task: wheel speeds in mm/s, positive = forward.
++void set_speeds(int16_t left_mmps, int16_t right_mmps, uint32_t now_ms);
++
++// Another task: switch the motors off if set_speeds() has gone silent.
++void failsafe_check(uint32_t now_ms);
++
++}  // namespace motor
+diff --git a/Firmware/IsoCare/test/test_motor_map/test_motor_map.cpp b/Firmware/IsoCare/test/test_motor_map/test_motor_map.cpp
+new file mode 100644
+index 0000000..e862379
+--- /dev/null
++++ b/Firmware/IsoCare/test/test_motor_map/test_motor_map.cpp
+@@ -0,0 +1,189 @@
++// Unit tests for lib/controller/motor_map (speed -> duty, ramp, pin mapping). Run with: pio test -e native
++#include <unity.h>
++
++#include "motor_map.h"
++
++using namespace ctl;
++
++void setUp() {}
++void tearDown() {}
++
++// 300 mm/s = duty 650, a wheel starts to turn at 250, ramp 34 per cycle, 10-bit PWM.
++static MotorConfig cfg(uint8_t trim = 100) { return MotorConfig{300, 250, 650, 34, trim, 1023}; }
++
++// ----------------------------------------------------------------- speed_to_duty
++
++void test_zero_speed_is_zero_duty() {
++  TEST_ASSERT_EQUAL_INT16(0, speed_to_duty(0, cfg()));
++}
++
++void test_full_speed_gets_max_duty_and_a_crawl_gets_about_min_duty() {
++  TEST_ASSERT_EQUAL_INT16(650, speed_to_duty(300, cfg()));
++  TEST_ASSERT_EQUAL_INT16(251, speed_to_duty(1, cfg()));      // 250 + 400/300 = 251.3: any speed above 0 turns the wheel
++}
++
++void test_the_middle_is_the_middle() {
++  TEST_ASSERT_EQUAL_INT16(450, speed_to_duty(150, cfg()));    // 250 + 400 x 0.5
++  TEST_ASSERT_EQUAL_INT16(383, speed_to_duty(100, cfg()));    // 250 + 400 / 3 = 383.3
++}
++
++void test_reverse_is_the_same_with_a_minus_sign() {
++  TEST_ASSERT_EQUAL_INT16(-650, speed_to_duty(-300, cfg()));
++  TEST_ASSERT_EQUAL_INT16(-450, speed_to_duty(-150, cfg()));
++}
++
++void test_speeds_above_the_cap_are_limited() {
++  TEST_ASSERT_EQUAL_INT16(650, speed_to_duty(900, cfg()));
++  TEST_ASSERT_EQUAL_INT16(-650, speed_to_duty(-32768, cfg()));
++}
++
++void test_duty_never_decreases_when_the_speed_increases() {
++  int16_t last = 0;
++  for (int v = 1; v <= 300; ++v) {
++    const int16_t d = speed_to_duty(static_cast<int16_t>(v), cfg());
++    TEST_ASSERT_TRUE(d >= last);
++    TEST_ASSERT_TRUE(d >= 250 && d <= 650);
++    last = d;
++  }
++}
++
++void test_trim_scales_one_motor() {
++  TEST_ASSERT_EQUAL_INT16(585, speed_to_duty(300, cfg(90)));   // 650 x 0.90
++  TEST_ASSERT_EQUAL_INT16(-585, speed_to_duty(-300, cfg(90)));
++}
++
++void test_trim_above_100_is_limited_to_full_scale() {
++  MotorConfig c = cfg(200);
++  TEST_ASSERT_EQUAL_INT16(1023, speed_to_duty(300, c));       // 1300 would not fit the PWM
++}
++
++void test_no_speed_cap_configured_means_no_duty() {
++  MotorConfig c = cfg();
++  c.max_speed_mmps = 0;
++  TEST_ASSERT_EQUAL_INT16(0, speed_to_duty(100, c));
++}
++
++// --------------------------------------------------------------------- ramp_duty
++
++void test_standing_start_jumps_to_min_duty_then_climbs_by_the_step() {
++  MotorConfig c = cfg();
++  int16_t d = 0;
++  d = ramp_duty(d, 650, c); TEST_ASSERT_EQUAL_INT16(250, d);
++  d = ramp_duty(d, 650, c); TEST_ASSERT_EQUAL_INT16(284, d);
++  d = ramp_duty(d, 650, c); TEST_ASSERT_EQUAL_INT16(318, d);
++}
++
++void test_the_ramp_arrives_exactly_at_the_target_and_stays() {
++  MotorConfig c = cfg();
++  int16_t d = 0;
++  int cycles = 0;
++  while (d != 650 && cycles < 100) { d = ramp_duty(d, 650, c); ++cycles; }
++  TEST_ASSERT_EQUAL_INT16(650, d);
++  TEST_ASSERT_EQUAL_INT(13, cycles);                          // 250, then 11 steps of 34 to 624, then the last 26
++  TEST_ASSERT_EQUAL_INT16(650, ramp_duty(d, 650, c));
++}
++
++void test_a_target_below_min_duty_is_reached_without_overshoot() {
++  TEST_ASSERT_EQUAL_INT16(225, ramp_duty(0, 225, cfg()));
++}
++
++void test_stopping_is_immediate() {
++  TEST_ASSERT_EQUAL_INT16(0, ramp_duty(650, 0, cfg()));
++  TEST_ASSERT_EQUAL_INT16(0, ramp_duty(-650, 0, cfg()));
++}
++
++void test_slowing_down_is_immediate() {
++  TEST_ASSERT_EQUAL_INT16(300, ramp_duty(650, 300, cfg()));
++  TEST_ASSERT_EQUAL_INT16(-300, ramp_duty(-650, -300, cfg()));
++}
++
++void test_reversing_goes_through_zero() {
++  MotorConfig c = cfg();
++  int16_t d = ramp_duty(500, -500, c);
++  TEST_ASSERT_EQUAL_INT16(0, d);                              // one cycle stopped...
++  d = ramp_duty(d, -500, c);
++  TEST_ASSERT_EQUAL_INT16(-250, d);                           // ...then the other way, starting at min duty
++  d = ramp_duty(-500, 500, c);
++  TEST_ASSERT_EQUAL_INT16(0, d);
++}
++
++void test_a_ramp_step_of_zero_means_no_limit() {
++  MotorConfig c = cfg();
++  c.ramp_step = 0;
++  TEST_ASSERT_EQUAL_INT16(650, ramp_duty(0, 650, c));
++}
++
++void test_the_ramp_works_the_same_in_reverse() {
++  MotorConfig c = cfg();
++  int16_t d = 0;
++  d = ramp_duty(d, -650, c); TEST_ASSERT_EQUAL_INT16(-250, d);
++  d = ramp_duty(d, -650, c); TEST_ASSERT_EQUAL_INT16(-284, d);
++}
++
++// ------------------------------------------------------------------- to_pin_duty
++
++void test_forward_drives_the_forward_input() {
++  const PinDuty p = to_pin_duty(400, false);
++  TEST_ASSERT_EQUAL_UINT16(400, p.forward);
++  TEST_ASSERT_EQUAL_UINT16(0, p.reverse);
++}
++
++void test_reverse_drives_the_reverse_input() {
++  const PinDuty p = to_pin_duty(-400, false);
++  TEST_ASSERT_EQUAL_UINT16(0, p.forward);
++  TEST_ASSERT_EQUAL_UINT16(400, p.reverse);
++}
++
++void test_zero_duty_has_both_inputs_low() {
++  const PinDuty p = to_pin_duty(0, false);
++  TEST_ASSERT_EQUAL_UINT16(0, p.forward);
++  TEST_ASSERT_EQUAL_UINT16(0, p.reverse);
++  const PinDuty q = to_pin_duty(0, true);
++  TEST_ASSERT_EQUAL_UINT16(0, q.forward);
++  TEST_ASSERT_EQUAL_UINT16(0, q.reverse);
++}
++
++void test_invert_swaps_the_two_inputs() {
++  const PinDuty p = to_pin_duty(400, true);
++  TEST_ASSERT_EQUAL_UINT16(0, p.forward);
++  TEST_ASSERT_EQUAL_UINT16(400, p.reverse);
++  const PinDuty q = to_pin_duty(-400, true);
++  TEST_ASSERT_EQUAL_UINT16(400, q.forward);
++  TEST_ASSERT_EQUAL_UINT16(0, q.reverse);
++}
++
++void test_both_inputs_are_never_driven_at_once() {
++  for (int d = -1023; d <= 1023; d += 7) {
++    for (int inv = 0; inv < 2; ++inv) {
++      const PinDuty p = to_pin_duty(static_cast<int16_t>(d), inv != 0);
++      TEST_ASSERT_TRUE(p.forward == 0 || p.reverse == 0);
++    }
++  }
++}
++
++int main(int, char**) {
++  UNITY_BEGIN();
++  RUN_TEST(test_zero_speed_is_zero_duty);
++  RUN_TEST(test_full_speed_gets_max_duty_and_a_crawl_gets_about_min_duty);
++  RUN_TEST(test_the_middle_is_the_middle);
++  RUN_TEST(test_reverse_is_the_same_with_a_minus_sign);
++  RUN_TEST(test_speeds_above_the_cap_are_limited);
++  RUN_TEST(test_duty_never_decreases_when_the_speed_increases);
++  RUN_TEST(test_trim_scales_one_motor);
++  RUN_TEST(test_trim_above_100_is_limited_to_full_scale);
++  RUN_TEST(test_no_speed_cap_configured_means_no_duty);
++  RUN_TEST(test_standing_start_jumps_to_min_duty_then_climbs_by_the_step);
++  RUN_TEST(test_the_ramp_arrives_exactly_at_the_target_and_stays);
++  RUN_TEST(test_a_target_below_min_duty_is_reached_without_overshoot);
++  RUN_TEST(test_stopping_is_immediate);
++  RUN_TEST(test_slowing_down_is_immediate);
++  RUN_TEST(test_reversing_goes_through_zero);
++  RUN_TEST(test_a_ramp_step_of_zero_means_no_limit);
++  RUN_TEST(test_the_ramp_works_the_same_in_reverse);
++  RUN_TEST(test_forward_drives_the_forward_input);
++  RUN_TEST(test_reverse_drives_the_reverse_input);
++  RUN_TEST(test_zero_duty_has_both_inputs_low);
++  RUN_TEST(test_invert_swaps_the_two_inputs);
++  RUN_TEST(test_both_inputs_are_never_driven_at_once);
++  return UNITY_END();
++}
