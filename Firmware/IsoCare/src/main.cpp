@@ -6,7 +6,7 @@
 // Three tasks, all pinned to core 1 (WiFi lives on core 0):
 //   control (priority 3, fixed 100 Hz)  owns the Controller: watchdog, commands, data; drives the motors
 //   comms   (priority 2, about 500 Hz)  owns the link: reads bytes, parses, writes frames
-//   sensors (priority 1, about 1 kHz)   owns the sensor drivers (ultrasonics, MPU6050, INA219) and
+//   sensors (priority 1, about 1 kHz)   owns the sensor drivers (ultrasonics, MPU6050, INA219, pulse sensor, MLX90614) and
 //                                       the motor failsafe (a second pair of eyes on the control task)
 //
 // Data between them moves ONLY through three queues:
@@ -14,6 +14,7 @@
 //   g_tx_q     anything -> comms    ctl::TxFrame  (a finished wire frame to send)
 //   g_range_q  sensors -> control   ctl::Ranges   (length 1: only the LATEST ranges are kept)
 //   g_i2c_q    sensors -> control   ctl::I2cReadings (length 1: only the LATEST gyro / battery values)
+//   g_vitals_q sensors -> control   ctl::VitalsReadings (length 1: only the LATEST heart rate / temperature)
 #include <Arduino.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -31,12 +32,14 @@
 #include "i2c_sensors.h"
 #include "motor.h"
 #include "ultrasonic.h"
+#include "vitals_sensors.h"
 
 // Queues copy items byte for byte, so the item types must be plain data.
 static_assert(std::is_trivially_copyable<ctl::Event>::value, "Event must be copyable through a queue");
 static_assert(std::is_trivially_copyable<ctl::TxFrame>::value, "TxFrame must be copyable through a queue");
 static_assert(std::is_trivially_copyable<ctl::Ranges>::value, "Ranges must be copyable through a queue");
 static_assert(std::is_trivially_copyable<ctl::I2cReadings>::value, "I2cReadings must be copyable through a queue");
+static_assert(std::is_trivially_copyable<ctl::VitalsReadings>::value, "VitalsReadings must be copyable through a queue");
 
 namespace {
 
@@ -44,6 +47,7 @@ QueueHandle_t g_cmd_q = nullptr;
 QueueHandle_t g_tx_q = nullptr;
 QueueHandle_t g_range_q = nullptr;
 QueueHandle_t g_i2c_q = nullptr;
+QueueHandle_t g_vitals_q = nullptr;
 
 ctl::ControllerConfig make_controller_config() {
   ctl::ControllerConfig c{};
@@ -61,6 +65,8 @@ ctl::ControllerConfig make_controller_config() {
   c.gyro_cal_min_samples = cfg::GYRO_CAL_MIN_SAMPLES;
   c.gyro_cal_max_spread_cdps = cfg::GYRO_CAL_MAX_SPREAD_CDPS;
   c.i2c_stale_ms = cfg::I2C_STALE_MS;
+  c.vitals_period_ms = cfg::VITALS_PERIOD_MS;
+  c.vitals_stale_ms = cfg::VITALS_STALE_MS;
   return c;
 }
 
@@ -97,6 +103,8 @@ void control_task(void*) {
     if (xQueueReceive(g_range_q, &ranges, 0) == pdTRUE) controller.set_ranges(ranges, now);
     ctl::I2cReadings i2c_readings;
     if (xQueueReceive(g_i2c_q, &i2c_readings, 0) == pdTRUE) controller.set_i2c(i2c_readings, now);
+    ctl::VitalsReadings vitals_readings;
+    if (xQueueReceive(g_vitals_q, &vitals_readings, 0) == pdTRUE) controller.set_vitals(vitals_readings, now);
 
     // 2. One control cycle.
     ctl::TxBatch out;
@@ -131,13 +139,17 @@ void control_task(void*) {
 void sensors_task(void*) {
   ultra::begin();   // here, so the echo interrupts are attached from this task
   i2c::begin();
+  vitals::begin();   // after i2c::begin(): the MLX90614 is on that bus
   ctl::Ranges ranges;
   ctl::I2cReadings i2c_readings;
+  ctl::VitalsReadings vitals_readings;
   for (;;) {
     // A finished echo (or a timeout) replaces whatever ranges were waiting in the queue.
     if (ultra::poll(micros(), ranges)) xQueueOverwrite(g_range_q, &ranges);
     // A new gyro sample or battery reading replaces whatever I2C readings were waiting.
     if (i2c::poll(millis(), i2c_readings)) xQueueOverwrite(g_i2c_q, &i2c_readings);
+    // Fresh pulse-sensor / thermometer readings replace whatever vitals readings were waiting.
+    if (vitals::poll(millis(), vitals_readings)) xQueueOverwrite(g_vitals_q, &vitals_readings);
     // If the control task ever hangs, the motors must not keep running on their last duty.
     motor::failsafe_check(millis());
     vTaskDelay(pdMS_TO_TICKS(1));
@@ -240,6 +252,7 @@ void setup() {
   g_tx_q = xQueueCreate(cfg::TX_QUEUE_LEN, sizeof(ctl::TxFrame));
   g_range_q = xQueueCreate(cfg::RANGE_QUEUE_LEN, sizeof(ctl::Ranges));
   g_i2c_q = xQueueCreate(cfg::I2C_QUEUE_LEN, sizeof(ctl::I2cReadings));
+  g_vitals_q = xQueueCreate(cfg::VITALS_QUEUE_LEN, sizeof(ctl::VitalsReadings));
 
   xTaskCreatePinnedToCore(control_task, "control", cfg::TASK_STACK_BYTES, nullptr, cfg::PRIO_CONTROL,
                           nullptr, 1);

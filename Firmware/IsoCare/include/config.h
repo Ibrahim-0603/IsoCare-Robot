@@ -85,6 +85,20 @@ constexpr uint8_t I2C_FAIL_LIMIT = 5;            // this many failed reads in a 
 constexpr uint32_t I2C_RETRY_MS = 500;           // while the MPU6050 is not answering, try to set it up again this often
 constexpr uint32_t I2C_STALE_MS = 500;           // no I2C readings at all for this long: IMU_FAULT
 
+// --- Vitals: pulse sensor (HW-827, analog) and forehead temperature (MLX90614) ---
+constexpr uint32_t VITALS_STALE_MS = 1000;       // no vitals readings for this long while measuring: VITALS_FAULT
+constexpr uint32_t VITALS_PUBLISH_MS = 200;      // the sensors task hands over fresh vitals readings this often
+constexpr uint32_t PULSE_SAMPLE_MS = 5;          // pulse sensor ADC sampling: 200 Hz
+constexpr uint32_t TEMP_SAMPLE_MS = 250;         // MLX90614 read: 4 Hz
+constexpr uint8_t TEMP_FAIL_LIMIT = 3;           // this many failed reads in a row: temperature sensor "not answering"
+constexpr uint16_t PULSE_MIN_AMPLITUDE = 100;    // TODO(calibrate): peak-to-peak ADC counts (12-bit) below which there is no finger
+constexpr uint16_t PULSE_MAX_AMPLITUDE = 3500;   // above this it cannot be a pulse (clipping, loose wire)
+constexpr uint16_t PULSE_MIN_IBI_MS = 300;       // 200 bpm
+constexpr uint16_t PULSE_MAX_IBI_MS = 1500;      // 40 bpm
+constexpr uint8_t PULSE_IBIS_NEEDED = 4;         // beat-to-beat intervals in a row before a heart rate is reported
+constexpr uint16_t PULSE_LOST_BEAT_MS = 3000;    // no beat this long: start over
+constexpr uint8_t PULSE_MAX_SPREAD_PCT = 30;     // intervals that disagree more than this are noise, not a pulse
+
 // --- Gyro calibration ---
 constexpr uint32_t GYRO_CAL_MS = 2000;           // protocol.md: robot stationary for about 2 s
 constexpr bool GYRO_CAL_AT_BOOT = true;          // THE SWITCH: calibrate at every power-up (robot must be still for the
@@ -97,6 +111,7 @@ constexpr uint8_t CMD_QUEUE_LEN = 8;             // comms -> control: events
 constexpr uint8_t TX_QUEUE_LEN = 16;             // control/comms -> comms: frames to send
 constexpr uint8_t RANGE_QUEUE_LEN = 1;           // sensors -> control: ONLY the latest ranges (overwrite)
 constexpr uint8_t I2C_QUEUE_LEN = 1;             // sensors -> control: ONLY the latest I2C readings (overwrite)
+constexpr uint8_t VITALS_QUEUE_LEN = 1;          // sensors -> control: ONLY the latest vitals readings (overwrite)
 
 // --- FreeRTOS tasks (stack sizes are in bytes on ESP32) ---
 constexpr uint32_t TASK_STACK_BYTES = 4096;      // TODO(calibrate): check high-water marks during bring-up

@@ -4,6 +4,7 @@
 //   * keeps the latest wheel command and enforces the drive watchdog
 //   * answers SYSTEM_CMD (with the ACK status that depends on its state)
 //   * produces FAKE encoder ticks, integrated from the commanded speed
+//   * runs the vitals measurement (MEASURE_CMD start / stop) and sends VITALS at 1 Hz while it is on
 //   * reports the REAL gyro rate (bias removed here, see gyro calibration) and the battery voltage
 //     handed over by the sensors task
 //   * reports the REAL ultrasonic ranges handed over by the sensors task, and applies the
@@ -65,6 +66,8 @@ struct ControllerConfig {
   uint16_t gyro_cal_min_samples;      // fewer samples than this: the calibration ends without a new bias
   uint16_t gyro_cal_max_spread_cdps;  // samples spread wider than this: the robot moved, start over
   uint32_t i2c_stale_ms;      // no new I2C readings for this long: IMU_FAULT, battery unknown (0 = check off)
+  uint32_t vitals_period_ms;  // VITALS interval while measuring (1000 = 1 Hz)
+  uint32_t vitals_stale_ms;   // no new vitals readings for this long while measuring: VITALS_FAULT (0 = check off)
 };
 
 class Controller {
@@ -105,10 +108,20 @@ class Controller {
     last_i2c_ms_ = now_ms;
   }
   bool imu_fault() const { return imu_fault_; }
+
+  // Store the latest vitals readings (heart rate, forehead temperature) from the sensors task.
+  void set_vitals(const VitalsReadings& r, uint32_t now_ms) {
+    vitals_ = r;
+    last_vitals_ms_ = now_ms;
+  }
+  bool measuring() const { return measuring_; }
+  bool vitals_fault() const { return vitals_fault_; }
   int32_t gyro_bias_cdps() const { return gyro_bias_cdps_; }
 
  private:
   void apply_system(proto::SystemCommand cmd, uint32_t now_ms, TxBatch& out);
+  void apply_measure(const proto::MeasureCmd& cmd, uint32_t now_ms, TxBatch& out);
+  proto::Vitals make_vitals(bool stale) const;
   void start_gyro_cal(uint32_t now_ms);
   void update_gyro_cal(uint32_t now_ms);
 
@@ -143,6 +156,12 @@ class Controller {
   uint32_t cal_n_;              //   their count,
   int16_t cal_min_, cal_max_;   //   and their extremes
   uint32_t cal_last_seq_;       //   last gyro sample already counted
+  VitalsReadings vitals_;
+  uint32_t last_vitals_ms_;     // when the last vitals readings arrived (or boot)
+  bool measuring_;              // a MEASURE_CMD start is active
+  uint8_t measure_mask_;        // sensor_mask::* of the active measurement
+  uint32_t next_vitals_ms_;     // when the next VITALS frame is due
+  bool vitals_fault_;           // measuring, but a requested sensor does not answer
 };
 
 }  // namespace ctl

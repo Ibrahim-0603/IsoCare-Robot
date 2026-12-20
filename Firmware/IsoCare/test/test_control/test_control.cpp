@@ -38,6 +38,8 @@ static ControllerConfig test_config() {
   c.gyro_cal_min_samples = 20;
   c.gyro_cal_max_spread_cdps = 300;
   c.i2c_stale_ms = 0;                    // off by default; see imu_config()
+  c.vitals_period_ms = 1000;
+  c.vitals_stale_ms = 0;                 // off by default; see vitals_config()
   return c;
 }
 
@@ -53,6 +55,12 @@ static Event system_cmd(proto::SystemCommand c) {
   e.system = proto::SystemCmd{c};
   return e;
 }
+static Event measure_cmd(proto::MeasureAction a, uint8_t mask) {
+  Event e{};
+  e.kind = Event::Kind::Measure;
+  e.measure = proto::MeasureCmd{a, mask};
+  return e;
+}
 static Event link_lost() {
   Event e{};
   e.kind = Event::Kind::LinkLost;
@@ -63,7 +71,8 @@ static Event link_lost() {
 struct Harness {
   Controller ctl;
   uint32_t now;
-  int sensor_count = 0, status_count = 0, ack_count = 0;
+  int sensor_count = 0, status_count = 0, ack_count = 0, vitals_count = 0;
+  proto::Vitals last_vitals{};
   proto::SensorData last_sensor{};
   proto::Status last_status{};
   proto::Ack last_ack{};
@@ -81,6 +90,9 @@ struct Harness {
       } else if (type == static_cast<uint8_t>(proto::MsgType::Status)) {
         TEST_ASSERT_TRUE(proto::decode(payload, len, last_status) == AckStatus::Ok);
         ++status_count;
+      } else if (type == static_cast<uint8_t>(proto::MsgType::Vitals)) {
+        TEST_ASSERT_TRUE(proto::decode(payload, len, last_vitals) == AckStatus::Ok);
+        ++vitals_count;
       } else if (type == static_cast<uint8_t>(proto::MsgType::Ack)) {
         TEST_ASSERT_TRUE(proto::decode(payload, len, last_ack) == AckStatus::Ok);
         ++ack_count;
@@ -109,6 +121,15 @@ struct Harness {
   void run(uint32_t ms, bool heartbeat = false, int16_t l = 0, int16_t r = 0) {
     for (uint32_t t = 0; t < ms; t += 10) {
       if (heartbeat && t % 50 == 0) send(drive(l, r));
+      step();
+      now += 10;
+    }
+  }
+  // Vitals readings as the sensors task would hand them over (every 200 ms).
+  VitalsReadings vit{false, false, 0, false, 0, true};
+  void run_vitals(uint32_t ms) {
+    for (uint32_t t = 0; t < ms; t += 10) {
+      if (t % 200 == 0) ctl.set_vitals(vit, now);
       step();
       now += 10;
     }
@@ -145,6 +166,16 @@ static ControllerConfig imu_config(bool cal_at_boot) {
   c.i2c_stale_ms = 500;
   return c;
 }
+
+// Vitals tests: a silent sensors task is a fault after 1 s.
+static ControllerConfig vitals_config() {
+  ControllerConfig c = test_config();
+  c.vitals_stale_ms = 1000;
+  return c;
+}
+
+namespace vf = proto::vitals_flag;
+namespace sm = proto::sensor_mask;
 
 // The real timing: no-echo hold 3 s, silent sensors 2 s.
 static ControllerConfig real_config() {
@@ -192,9 +223,35 @@ void test_dispatch_bad_system_cmd_gets_bad_payload_ack() {
   TEST_ASSERT_TRUE(d.reply && d.ack.status == AckStatus::BadPayload);
 }
 
+void test_dispatch_valid_measure_cmd_gives_event() {
+  const uint8_t payload[] = {0x01, 0x03};   // start, heart rate + IR temperature
+  Dispatch d = dispatch(make_frame(0x03, payload, 2));
+  TEST_ASSERT_FALSE(d.reply);                 // the ACK comes from the controller
+  TEST_ASSERT_TRUE(d.event.kind == Event::Kind::Measure);
+  TEST_ASSERT_TRUE(d.event.measure.action == proto::MeasureAction::Start);
+  TEST_ASSERT_EQUAL_UINT8(0x03, d.event.measure.sensor_mask);
+}
+
+void test_dispatch_bad_measure_cmd_gets_bad_payload_ack() {
+  const uint8_t bad_action[] = {0x02, 0x01};
+  Dispatch d = dispatch(make_frame(0x03, bad_action, 2));
+  TEST_ASSERT_TRUE(d.event.kind == Event::Kind::None);
+  TEST_ASSERT_TRUE(d.reply);
+  TEST_ASSERT_EQUAL_UINT8(0x03, d.ack.acked_type);
+  TEST_ASSERT_TRUE(d.ack.status == AckStatus::BadPayload);
+
+  const uint8_t bad_mask[] = {0x01, 0x08};
+  d = dispatch(make_frame(0x03, bad_mask, 2));
+  TEST_ASSERT_TRUE(d.reply && d.ack.status == AckStatus::BadPayload);
+
+  const uint8_t short_payload[] = {0x01};
+  d = dispatch(make_frame(0x03, short_payload, 1));
+  TEST_ASSERT_TRUE(d.reply && d.ack.status == AckStatus::BadPayload);
+}
+
 void test_dispatch_unknown_and_unimplemented_types_get_unknown_type_ack() {
   const uint8_t payload[] = {0x00, 0x00, 0x00};
-  const uint8_t types[] = {0x00, 0x02, 0x03, 0x05, 0x7F, 0x81, 0x82, 0xFF};  // 0x02/0x03: slice 2
+  const uint8_t types[] = {0x00, 0x02, 0x05, 0x7F, 0x81, 0x82, 0xFF};  // 0x02: drawer, slice 2b
   for (uint8_t t : types) {
     Dispatch d = dispatch(make_frame(t, payload, 3));
     TEST_ASSERT_TRUE_MESSAGE(d.reply, "must reply");
@@ -709,12 +766,203 @@ void test_battery_is_zero_when_there_is_no_reading_or_the_readings_stop() {
   TEST_ASSERT_EQUAL_UINT16(0, h.last_status.battery_mv);
 }
 
+// ----------------------------------------------------------------- vitals
+
+void test_measure_start_is_acked_and_vitals_start_at_once() {
+  Harness h(0, vitals_config());
+  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate | sm::kIrTemp));
+  TEST_ASSERT_EQUAL_UINT8(0x03, h.last_ack.acked_type);
+  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::Ok);
+  TEST_ASSERT_TRUE(h.ctl.measuring());
+  h.step();
+  TEST_ASSERT_EQUAL_INT(1, h.vitals_count);                            // the first VITALS needs no waiting
+}
+
+void test_vitals_come_once_a_second_while_measuring() {
+  Harness h(0, vitals_config());
+  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate));
+  h.run_vitals(3100);                                                  // t = 0, 1000, 2000, 3000
+  TEST_ASSERT_EQUAL_INT(4, h.vitals_count);
+}
+
+void test_no_vitals_when_not_measuring() {
+  Harness h(0, vitals_config());
+  h.vit = VitalsReadings{true, true, 72, true, 3640, true};
+  h.run_vitals(3100);
+  TEST_ASSERT_EQUAL_INT(0, h.vitals_count);
+  TEST_ASSERT_FALSE(h.ctl.measuring());
+}
+
+void test_measure_stop_is_acked_and_ends_the_vitals() {
+  Harness h(0, vitals_config());
+  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate));
+  h.run_vitals(1100);
+  const int before = h.vitals_count;
+  h.send(measure_cmd(proto::MeasureAction::Stop, 0));
+  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::Ok);
+  TEST_ASSERT_FALSE(h.ctl.measuring());
+  h.run_vitals(3000);
+  TEST_ASSERT_EQUAL_INT(before, h.vitals_count);
+}
+
+void test_stop_without_a_measurement_is_fine() {
+  Harness h(0, vitals_config());
+  h.send(measure_cmd(proto::MeasureAction::Stop, 0));
+  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::Ok);
+}
+
+void test_start_with_an_empty_mask_is_refused_as_bad_payload() {
+  Harness h(0, vitals_config());
+  h.send(measure_cmd(proto::MeasureAction::Start, 0));
+  TEST_ASSERT_EQUAL_UINT8(0x03, h.last_ack.acked_type);
+  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::BadPayload);
+  TEST_ASSERT_FALSE(h.ctl.measuring());
+}
+
+void test_vitals_carry_heart_rate_and_temperature_with_their_flags() {
+  Harness h(0, vitals_config());
+  h.vit = VitalsReadings{true, true, 72, true, 3640, true};
+  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate | sm::kIrTemp));
+  h.run_vitals(100);
+  TEST_ASSERT_EQUAL_UINT8(vf::kHrValid | vf::kIrTempValid | vf::kFingerDetected, h.last_vitals.flags);
+  TEST_ASSERT_EQUAL_UINT8(72, h.last_vitals.heart_rate_bpm);
+  TEST_ASSERT_EQUAL_INT16(3640, h.last_vitals.temp_ir_cdeg);
+  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.spo2_percent);              // no SpO2 sensor: never valid
+  TEST_ASSERT_EQUAL_INT16(0, h.last_vitals.temp_contact_cdeg);
+  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.flags & (vf::kSpo2Valid | vf::kContactTempValid));
+}
+
+void test_only_the_requested_sensors_are_reported() {
+  Harness h(0, vitals_config());
+  h.vit = VitalsReadings{true, true, 72, true, 3640, true};
+  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate));
+  h.run_vitals(100);
+  TEST_ASSERT_EQUAL_UINT8(vf::kHrValid | vf::kFingerDetected, h.last_vitals.flags);
+  TEST_ASSERT_EQUAL_INT16(0, h.last_vitals.temp_ir_cdeg);
+
+  Harness t(0, vitals_config());
+  t.vit = VitalsReadings{true, true, 72, true, 3640, true};
+  t.send(measure_cmd(proto::MeasureAction::Start, sm::kIrTemp));
+  t.run_vitals(100);
+  TEST_ASSERT_EQUAL_UINT8(vf::kIrTempValid, t.last_vitals.flags);
+  TEST_ASSERT_EQUAL_UINT8(0, t.last_vitals.heart_rate_bpm);
+}
+
+void test_the_unfitted_contact_temperature_sensor_gives_nothing() {
+  Harness h(0, vitals_config());
+  h.vit = VitalsReadings{true, true, 72, true, 3640, true};
+  h.send(measure_cmd(proto::MeasureAction::Start, sm::kContactTemp));
+  h.run_vitals(100);
+  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.flags);
+  TEST_ASSERT_BITS_LOW(sf::kVitalsFault, h.ctl.flags());              // asking for it is not a fault
+}
+
+void test_finger_without_a_heart_rate_is_only_a_finger() {
+  Harness h(0, vitals_config());
+  h.vit = VitalsReadings{true, false, 0, true, 3500, true};
+  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate));
+  h.run_vitals(100);
+  TEST_ASSERT_EQUAL_UINT8(vf::kFingerDetected, h.last_vitals.flags);
+  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.heart_rate_bpm);
+}
+
+void test_a_heart_rate_without_a_finger_is_not_passed_on() {
+  Harness h(0, vitals_config());
+  h.vit = VitalsReadings{false, true, 72, false, 0, true};
+  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate));
+  h.run_vitals(100);
+  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.flags);
+  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.heart_rate_bpm);
+}
+
+void test_an_implausible_temperature_is_not_flagged_valid() {
+  Harness h(0, vitals_config());
+  h.vit = VitalsReadings{false, false, 0, false, 0, true};            // the sensor answered, the value was rejected
+  h.send(measure_cmd(proto::MeasureAction::Start, sm::kIrTemp));
+  h.run_vitals(100);
+  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.flags);
+  TEST_ASSERT_BITS_LOW(sf::kVitalsFault, h.ctl.flags());              // an odd reading is not a dead sensor
+}
+
+void test_a_temperature_sensor_that_does_not_answer_is_a_vitals_fault() {
+  Harness h(0, vitals_config());
+  h.vit = VitalsReadings{true, true, 72, false, 0, false};
+  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate | sm::kIrTemp));
+  const int before = h.status_count;
+  h.run_vitals(100);
+  TEST_ASSERT_TRUE(h.ctl.vitals_fault());
+  TEST_ASSERT_BITS_HIGH(sf::kVitalsFault, h.last_status.flags);
+  TEST_ASSERT_TRUE(h.status_count > before);                           // STATUS goes out at once
+  TEST_ASSERT_EQUAL_UINT8(vf::kHrValid | vf::kFingerDetected, h.last_vitals.flags);   // the heart rate still works
+  h.vit.temp_sensor_ok = true;
+  h.vit.temp_valid = true;
+  h.vit.temp_cdeg = 3600;
+  h.run_vitals(400);
+  TEST_ASSERT_FALSE(h.ctl.vitals_fault());
+  TEST_ASSERT_BITS_LOW(sf::kVitalsFault, h.last_status.flags);
+}
+
+void test_a_dead_temperature_sensor_is_not_a_fault_when_only_heart_rate_is_measured() {
+  Harness h(0, vitals_config());
+  h.vit = VitalsReadings{true, true, 72, false, 0, false};
+  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate));
+  h.run_vitals(500);
+  TEST_ASSERT_FALSE(h.ctl.vitals_fault());
+}
+
+void test_no_vitals_fault_while_not_measuring() {
+  Harness h(0, vitals_config());
+  h.vit = VitalsReadings{false, false, 0, false, 0, false};
+  h.run_vitals(1500);
+  TEST_ASSERT_FALSE(h.ctl.vitals_fault());
+}
+
+void test_a_silent_sensors_task_is_a_vitals_fault_with_nothing_valid() {
+  Harness h(0, vitals_config());
+  h.vit = VitalsReadings{true, true, 72, true, 3640, true};
+  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate | sm::kIrTemp));
+  h.run_vitals(500);
+  TEST_ASSERT_EQUAL_UINT8(vf::kHrValid | vf::kIrTempValid | vf::kFingerDetected, h.last_vitals.flags);
+  h.run(1600, false);                                                  // the readings stop (last at 0.4 s); stale from 1.4 s; the VITALS at 2.0 s shows it
+  TEST_ASSERT_TRUE(h.ctl.vitals_fault());
+  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.flags);                     // old values are not repeated as if they were current
+  h.run_vitals(1000);                                                  // readings are back; the next VITALS (3.0 s) carries them
+  TEST_ASSERT_FALSE(h.ctl.vitals_fault());
+  TEST_ASSERT_EQUAL_UINT8(vf::kHrValid | vf::kIrTempValid | vf::kFingerDetected, h.last_vitals.flags);
+}
+
+void test_a_second_start_changes_the_mask_but_keeps_the_schedule() {
+  Harness h(0, vitals_config());
+  h.vit = VitalsReadings{true, true, 72, true, 3640, true};
+  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate));
+  h.run_vitals(500);
+  TEST_ASSERT_EQUAL_INT(1, h.vitals_count);
+  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate | sm::kIrTemp));
+  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::Ok);
+  h.run_vitals(400);                                                   // 0.9 s since the first VITALS: nothing yet
+  TEST_ASSERT_EQUAL_INT(1, h.vitals_count);
+  h.run_vitals(200);                                                   // 1.1 s: the next one, now with temperature
+  TEST_ASSERT_EQUAL_INT(2, h.vitals_count);
+  TEST_ASSERT_BITS_HIGH(vf::kIrTempValid, h.last_vitals.flags);
+}
+
+void test_measuring_does_not_disturb_driving_or_the_obstacle_rule() {
+  Harness h(0, vitals_config());
+  h.vit = VitalsReadings{true, true, 72, true, 3640, true};
+  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate | sm::kIrTemp));
+  h.run(500, true, 200, 200);
+  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_out_mmps());
+  TEST_ASSERT_TRUE(h.sensor_count >= 25);                              // SENSOR_DATA stays at 50 Hz
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_dispatch_valid_drive_gives_event_and_no_ack);
   RUN_TEST(test_dispatch_malformed_drive_is_dropped_silently);
   RUN_TEST(test_dispatch_valid_system_cmd_gives_event);
   RUN_TEST(test_dispatch_bad_system_cmd_gets_bad_payload_ack);
+  RUN_TEST(test_dispatch_valid_measure_cmd_gives_event);
+  RUN_TEST(test_dispatch_bad_measure_cmd_gets_bad_payload_ack);
   RUN_TEST(test_dispatch_unknown_and_unimplemented_types_get_unknown_type_ack);
   RUN_TEST(test_first_step_announces_itself);
   RUN_TEST(test_sensor_data_is_50_hz);
@@ -732,6 +980,24 @@ int main(int, char**) {
   RUN_TEST(test_gyro_recalibration_flow);
   RUN_TEST(test_clear_fault_and_soft_reset);
   RUN_TEST(test_events_with_kind_none_do_nothing);
+  RUN_TEST(test_measure_start_is_acked_and_vitals_start_at_once);
+  RUN_TEST(test_vitals_come_once_a_second_while_measuring);
+  RUN_TEST(test_no_vitals_when_not_measuring);
+  RUN_TEST(test_measure_stop_is_acked_and_ends_the_vitals);
+  RUN_TEST(test_stop_without_a_measurement_is_fine);
+  RUN_TEST(test_start_with_an_empty_mask_is_refused_as_bad_payload);
+  RUN_TEST(test_vitals_carry_heart_rate_and_temperature_with_their_flags);
+  RUN_TEST(test_only_the_requested_sensors_are_reported);
+  RUN_TEST(test_the_unfitted_contact_temperature_sensor_gives_nothing);
+  RUN_TEST(test_finger_without_a_heart_rate_is_only_a_finger);
+  RUN_TEST(test_a_heart_rate_without_a_finger_is_not_passed_on);
+  RUN_TEST(test_an_implausible_temperature_is_not_flagged_valid);
+  RUN_TEST(test_a_temperature_sensor_that_does_not_answer_is_a_vitals_fault);
+  RUN_TEST(test_a_dead_temperature_sensor_is_not_a_fault_when_only_heart_rate_is_measured);
+  RUN_TEST(test_no_vitals_fault_while_not_measuring);
+  RUN_TEST(test_a_silent_sensors_task_is_a_vitals_fault_with_nothing_valid);
+  RUN_TEST(test_a_second_start_changes_the_mask_but_keeps_the_schedule);
+  RUN_TEST(test_measuring_does_not_disturb_driving_or_the_obstacle_rule);
   RUN_TEST(test_gyro_rate_passes_through_when_there_is_no_bias);
   RUN_TEST(test_gyro_calibration_runs_at_boot_when_switched_on);
   RUN_TEST(test_no_calibration_at_boot_when_switched_off);

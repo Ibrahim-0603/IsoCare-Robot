@@ -1,0 +1,1836 @@
+diff --git a/Firmware/IsoCare/include/config.h b/Firmware/IsoCare/include/config.h
+index 73c7c25..310b17b 100644
+--- a/Firmware/IsoCare/include/config.h
++++ b/Firmware/IsoCare/include/config.h
+@@ -85,6 +85,20 @@ constexpr uint8_t I2C_FAIL_LIMIT = 5;            // this many failed reads in a
+ constexpr uint32_t I2C_RETRY_MS = 500;           // while the MPU6050 is not answering, try to set it up again this often
+ constexpr uint32_t I2C_STALE_MS = 500;           // no I2C readings at all for this long: IMU_FAULT
+ 
++// --- Vitals: pulse sensor (HW-827, analog) and forehead temperature (MLX90614) ---
++constexpr uint32_t VITALS_STALE_MS = 1000;       // no vitals readings for this long while measuring: VITALS_FAULT
++constexpr uint32_t VITALS_PUBLISH_MS = 200;      // the sensors task hands over fresh vitals readings this often
++constexpr uint32_t PULSE_SAMPLE_MS = 5;          // pulse sensor ADC sampling: 200 Hz
++constexpr uint32_t TEMP_SAMPLE_MS = 250;         // MLX90614 read: 4 Hz
++constexpr uint8_t TEMP_FAIL_LIMIT = 3;           // this many failed reads in a row: temperature sensor "not answering"
++constexpr uint16_t PULSE_MIN_AMPLITUDE = 100;    // TODO(calibrate): peak-to-peak ADC counts (12-bit) below which there is no finger
++constexpr uint16_t PULSE_MAX_AMPLITUDE = 3500;   // above this it cannot be a pulse (clipping, loose wire)
++constexpr uint16_t PULSE_MIN_IBI_MS = 300;       // 200 bpm
++constexpr uint16_t PULSE_MAX_IBI_MS = 1500;      // 40 bpm
++constexpr uint8_t PULSE_IBIS_NEEDED = 4;         // beat-to-beat intervals in a row before a heart rate is reported
++constexpr uint16_t PULSE_LOST_BEAT_MS = 3000;    // no beat this long: start over
++constexpr uint8_t PULSE_MAX_SPREAD_PCT = 30;     // intervals that disagree more than this are noise, not a pulse
++
+ // --- Gyro calibration ---
+ constexpr uint32_t GYRO_CAL_MS = 2000;           // protocol.md: robot stationary for about 2 s
+ constexpr bool GYRO_CAL_AT_BOOT = true;          // THE SWITCH: calibrate at every power-up (robot must be still for the
+@@ -97,6 +111,7 @@ constexpr uint8_t CMD_QUEUE_LEN = 8;             // comms -> control: events
+ constexpr uint8_t TX_QUEUE_LEN = 16;             // control/comms -> comms: frames to send
+ constexpr uint8_t RANGE_QUEUE_LEN = 1;           // sensors -> control: ONLY the latest ranges (overwrite)
+ constexpr uint8_t I2C_QUEUE_LEN = 1;             // sensors -> control: ONLY the latest I2C readings (overwrite)
++constexpr uint8_t VITALS_QUEUE_LEN = 1;          // sensors -> control: ONLY the latest vitals readings (overwrite)
+ 
+ // --- FreeRTOS tasks (stack sizes are in bytes on ESP32) ---
+ constexpr uint32_t TASK_STACK_BYTES = 4096;      // TODO(calibrate): check high-water marks during bring-up
+diff --git a/Firmware/IsoCare/lib/controller/controller.cpp b/Firmware/IsoCare/lib/controller/controller.cpp
+index 03ead2b..c135af6 100644
+--- a/Firmware/IsoCare/lib/controller/controller.cpp
++++ b/Firmware/IsoCare/lib/controller/controller.cpp
+@@ -52,7 +52,13 @@ Controller::Controller(const ControllerConfig& cfg, uint32_t boot_ms)
+       cal_n_(0),
+       cal_min_(0),
+       cal_max_(0),
+-      cal_last_seq_(0) {
++      cal_last_seq_(0),
++      vitals_{false, false, 0, false, 0, true},   // "sensor ok" until told otherwise, like the gyro
++      last_vitals_ms_(boot_ms),
++      measuring_(false),
++      measure_mask_(0),
++      next_vitals_ms_(0),
++      vitals_fault_(false) {
+   if (c_.gyro_cal_at_boot) start_gyro_cal(boot_ms);
+ }
+ 
+@@ -64,6 +70,7 @@ uint16_t Controller::flags() const {
+   if (obst_ == ObstacleState::Stop) f |= proto::status_flag::kObstStop;
+   if (range_fault_) f |= proto::status_flag::kRangeFault;
+   if (imu_fault_) f |= proto::status_flag::kImuFault;
++  if (vitals_fault_) f |= proto::status_flag::kVitalsFault;
+   return f;
+ }
+ 
+@@ -88,11 +95,54 @@ void Controller::apply(const Event& ev, uint32_t now_ms, TxBatch& out) {
+       apply_system(ev.system.command, now_ms, out);
+       break;
+ 
++    case Event::Kind::Measure:
++      apply_measure(ev.measure, now_ms, out);
++      break;
++
+     case Event::Kind::None:
+       break;
+   }
+ }
+ 
++// MEASURE_CMD: start or stop the vitals measurement. Always ACKed.
++//   * stop is always OK
++//   * start with an empty mask is BadPayload: there is nothing to measure
++//   * start while already measuring just changes the mask; the 1 Hz schedule goes on
++// A requested sensor that is not answering is not a refusal: the measurement runs, VITALS_FAULT
++// is set and the VITALS frames simply carry no valid value for it.
++void Controller::apply_measure(const proto::MeasureCmd& cmd, uint32_t now_ms, TxBatch& out) {
++  proto::AckStatus status = proto::AckStatus::Ok;
++  if (cmd.action == proto::MeasureAction::Stop) {
++    measuring_ = false;
++  } else if (cmd.sensor_mask == 0) {
++    status = proto::AckStatus::BadPayload;
++  } else {
++    if (!measuring_) next_vitals_ms_ = now_ms;   // the first VITALS goes out at once
++    measuring_ = true;
++    measure_mask_ = cmd.sensor_mask;
++  }
++  out.add(proto::Ack{static_cast<uint8_t>(proto::MsgType::MeasureCmd), status});
++}
++
++// One VITALS sample from the latest readings. Only what was asked for (the mask) and what is
++// valid is flagged; SpO2 and the contact temperature are never valid on this robot.
++proto::Vitals Controller::make_vitals(bool stale) const {
++  proto::Vitals v{};
++  if (stale) return v;   // the sensors task is silent: nothing here can be trusted
++  if ((measure_mask_ & proto::sensor_mask::kHeartRate) != 0) {
++    if (vitals_.finger) v.flags |= proto::vitals_flag::kFingerDetected;
++    if (vitals_.finger && vitals_.hr_valid) {
++      v.flags |= proto::vitals_flag::kHrValid;
++      v.heart_rate_bpm = vitals_.bpm;
++    }
++  }
++  if ((measure_mask_ & proto::sensor_mask::kIrTemp) != 0 && vitals_.temp_sensor_ok && vitals_.temp_valid) {
++    v.flags |= proto::vitals_flag::kIrTempValid;
++    v.temp_ir_cdeg = vitals_.temp_cdeg;
++  }
++  return v;
++}
++
+ void Controller::apply_system(proto::SystemCommand cmd, uint32_t now_ms, TxBatch& out) {
+   proto::AckStatus status = proto::AckStatus::Ok;
+   switch (cmd) {
+@@ -128,6 +178,12 @@ void Controller::step(uint32_t now_ms, TxBatch& out) {
+   imu_fault_ = i2c_stale || !i2c_.gyro_ok;
+   update_gyro_cal(now_ms);
+ 
++  // Vitals: a requested sensor that does not answer, or a silent sensors task, is VITALS_FAULT.
++  const bool vitals_stale =
++      c_.vitals_stale_ms != 0 && static_cast<uint32_t>(now_ms - last_vitals_ms_) >= c_.vitals_stale_ms;
++  vitals_fault_ = measuring_ && (vitals_stale || ((measure_mask_ & proto::sensor_mask::kIrTemp) != 0 &&
++                                                  !vitals_.temp_sensor_ok));
++
+   // Sensors silent: no new ranges for range_stale_ms. The last reading is trusted until then;
+   // after that the robot cannot see, so forward motion is blocked and RANGE_FAULT is set.
+   // The fault is live, not latched: it clears by itself when new ranges arrive.
+@@ -186,6 +242,12 @@ void Controller::step(uint32_t now_ms, TxBatch& out) {
+     }
+   }
+ 
++  // VITALS: 1 Hz while measuring, the first one as soon as the measurement starts.
++  if (measuring_ && reached(now_ms, next_vitals_ms_)) {
++    out.add(make_vitals(vitals_stale));
++    next_vitals_ms_ = now_ms + c_.vitals_period_ms;
++  }
++
+   // STATUS: immediately on any change, plus every status_period_ms.
+   const uint16_t f = flags();
+   if (!status_sent_ || f != last_status_flags_ || reached(now_ms, next_status_ms_)) {
+diff --git a/Firmware/IsoCare/lib/controller/controller.h b/Firmware/IsoCare/lib/controller/controller.h
+index c5bd7a1..57eb3f3 100644
+--- a/Firmware/IsoCare/lib/controller/controller.h
++++ b/Firmware/IsoCare/lib/controller/controller.h
+@@ -4,6 +4,7 @@
+ //   * keeps the latest wheel command and enforces the drive watchdog
+ //   * answers SYSTEM_CMD (with the ACK status that depends on its state)
+ //   * produces FAKE encoder ticks, integrated from the commanded speed
++//   * runs the vitals measurement (MEASURE_CMD start / stop) and sends VITALS at 1 Hz while it is on
+ //   * reports the REAL gyro rate (bias removed here, see gyro calibration) and the battery voltage
+ //     handed over by the sensors task
+ //   * reports the REAL ultrasonic ranges handed over by the sensors task, and applies the
+@@ -65,6 +66,8 @@ struct ControllerConfig {
+   uint16_t gyro_cal_min_samples;      // fewer samples than this: the calibration ends without a new bias
+   uint16_t gyro_cal_max_spread_cdps;  // samples spread wider than this: the robot moved, start over
+   uint32_t i2c_stale_ms;      // no new I2C readings for this long: IMU_FAULT, battery unknown (0 = check off)
++  uint32_t vitals_period_ms;  // VITALS interval while measuring (1000 = 1 Hz)
++  uint32_t vitals_stale_ms;   // no new vitals readings for this long while measuring: VITALS_FAULT (0 = check off)
+ };
+ 
+ class Controller {
+@@ -105,10 +108,20 @@ class Controller {
+     last_i2c_ms_ = now_ms;
+   }
+   bool imu_fault() const { return imu_fault_; }
++
++  // Store the latest vitals readings (heart rate, forehead temperature) from the sensors task.
++  void set_vitals(const VitalsReadings& r, uint32_t now_ms) {
++    vitals_ = r;
++    last_vitals_ms_ = now_ms;
++  }
++  bool measuring() const { return measuring_; }
++  bool vitals_fault() const { return vitals_fault_; }
+   int32_t gyro_bias_cdps() const { return gyro_bias_cdps_; }
+ 
+  private:
+   void apply_system(proto::SystemCommand cmd, uint32_t now_ms, TxBatch& out);
++  void apply_measure(const proto::MeasureCmd& cmd, uint32_t now_ms, TxBatch& out);
++  proto::Vitals make_vitals(bool stale) const;
+   void start_gyro_cal(uint32_t now_ms);
+   void update_gyro_cal(uint32_t now_ms);
+ 
+@@ -143,6 +156,12 @@ class Controller {
+   uint32_t cal_n_;              //   their count,
+   int16_t cal_min_, cal_max_;   //   and their extremes
+   uint32_t cal_last_seq_;       //   last gyro sample already counted
++  VitalsReadings vitals_;
++  uint32_t last_vitals_ms_;     // when the last vitals readings arrived (or boot)
++  bool measuring_;              // a MEASURE_CMD start is active
++  uint8_t measure_mask_;        // sensor_mask::* of the active measurement
++  uint32_t next_vitals_ms_;     // when the next VITALS frame is due
++  bool vitals_fault_;           // measuring, but a requested sensor does not answer
+ };
+ 
+ }  // namespace ctl
+diff --git a/Firmware/IsoCare/lib/controller/dispatcher.cpp b/Firmware/IsoCare/lib/controller/dispatcher.cpp
+index df7d00a..33050c2 100644
+--- a/Firmware/IsoCare/lib/controller/dispatcher.cpp
++++ b/Firmware/IsoCare/lib/controller/dispatcher.cpp
+@@ -30,6 +30,18 @@ Dispatch dispatch(const proto::Frame& frame) {
+       break;
+     }
+ 
++    case static_cast<uint8_t>(proto::MsgType::MeasureCmd): {
++      proto::MeasureCmd cmd{};
++      if (proto::decode(frame.payload, frame.len, cmd) == proto::AckStatus::Ok) {
++        d.event.kind = Event::Kind::Measure;
++        d.event.measure = cmd;
++      } else {
++        d.reply = true;
++        d.ack = proto::Ack{frame.type, proto::AckStatus::BadPayload};
++      }
++      break;
++    }
++
+     default:
+       d.reply = true;
+       d.ack = proto::Ack{frame.type, proto::AckStatus::UnknownType};
+diff --git a/Firmware/IsoCare/lib/controller/dispatcher.h b/Firmware/IsoCare/lib/controller/dispatcher.h
+index 2db7b5f..49a2a10 100644
+--- a/Firmware/IsoCare/lib/controller/dispatcher.h
++++ b/Firmware/IsoCare/lib/controller/dispatcher.h
+@@ -22,11 +22,13 @@ struct Event {
+     None = 0,
+     Drive,     // a valid DRIVE_CMD arrived
+     System,    // a valid SYSTEM_CMD arrived
++    Measure,   // a valid MEASURE_CMD arrived
+     LinkLost,  // the transport dropped (made by the comms task, never by a frame)
+   };
+   Kind kind;
+   proto::DriveCmd drive;
+   proto::SystemCmd system;
++  proto::MeasureCmd measure;
+ };
+ 
+ struct Dispatch {
+@@ -37,9 +39,9 @@ struct Dispatch {
+ 
+ // Rules (protocol.md):
+ //  * DRIVE_CMD is never ACKed. A malformed one is dropped and does NOT refresh the watchdog.
+-//  * SYSTEM_CMD with a bad payload gets ACK BadPayload.
+-//  * Any other TYPE with a valid checksum gets ACK UnknownType, including DRAWER_CMD (0x02)
+-//    and MEASURE_CMD (0x03), which are not implemented yet (message layer slice 2).
++//  * SYSTEM_CMD and MEASURE_CMD with a bad payload get ACK BadPayload.
++//  * Any other TYPE with a valid checksum gets ACK UnknownType, including DRAWER_CMD (0x02),
++//    which is not implemented yet (message layer slice 2b).
+ Dispatch dispatch(const proto::Frame& frame);
+ 
+ }  // namespace ctl
+diff --git a/Firmware/IsoCare/lib/controller/i2c_readings.cpp b/Firmware/IsoCare/lib/controller/i2c_readings.cpp
+index 56e8cf7..840a425 100644
+--- a/Firmware/IsoCare/lib/controller/i2c_readings.cpp
++++ b/Firmware/IsoCare/lib/controller/i2c_readings.cpp
+@@ -11,6 +11,26 @@ int16_t mpu_raw_to_cdps(int16_t raw) {
+   return static_cast<int16_t>(cdps);
+ }
+ 
++int16_t mlx_raw_to_cdeg(uint16_t raw, bool& valid) {
++  valid = false;
++  if ((raw & 0x8000u) != 0) return 0;                          // the sensor's own error flag
++  const int32_t cdeg = static_cast<int32_t>(raw) * 2 - 27315;  // raw x 0.02 K x 100, minus 273.15 K
++  if (cdeg < -4000 || cdeg > 12000) return 0;                  // not a temperature this robot can see
++  valid = true;
++  return static_cast<int16_t>(cdeg);
++}
++
++uint8_t smbus_pec(const uint8_t* data, uint8_t n) {
++  uint8_t crc = 0;
++  for (uint8_t i = 0; i < n; ++i) {
++    crc ^= data[i];
++    for (uint8_t bit = 0; bit < 8; ++bit) {
++      crc = static_cast<uint8_t>((crc & 0x80u) ? ((crc << 1) ^ 0x07u) : (crc << 1));
++    }
++  }
++  return crc;
++}
++
+ uint16_t ina219_bus_to_mv(uint16_t reg, bool& valid) {
+   valid = (reg & 0x0001u) == 0;
+   if (!valid) return 0;
+diff --git a/Firmware/IsoCare/lib/controller/i2c_readings.h b/Firmware/IsoCare/lib/controller/i2c_readings.h
+index be3d986..6299365 100644
+--- a/Firmware/IsoCare/lib/controller/i2c_readings.h
++++ b/Firmware/IsoCare/lib/controller/i2c_readings.h
+@@ -18,6 +18,24 @@ struct I2cReadings {
+   uint16_t battery_mv;    // INA219 bus voltage in mV, 0 = no valid reading
+ };
+ 
++// What the vitals sensors hand to the control task (heart rate from the HW-827, forehead
++// temperature from the MLX90614), through the same kind of latest-value queue.
++struct VitalsReadings {
++  bool finger;           // a pulse-sized signal is on the pulse sensor
++  bool hr_valid;         // bpm can be used
++  uint8_t bpm;           // heart rate, 0 unless hr_valid
++  bool temp_valid;       // temp_cdeg can be used (the sensor answered with a plausible value)
++  int16_t temp_cdeg;     // forehead temperature in 0.01 deg C, 0 unless temp_valid
++  bool temp_sensor_ok;   // the MLX90614 is answering on the I2C bus
++};
++
++// MLX90614 object-temperature register (0x07) to 0.01 deg C. The sensor reports kelvin in 0.02 K steps;
++// bit 15 is its error flag. `valid` is false for the error flag or a value outside -40..120 deg C.
++int16_t mlx_raw_to_cdeg(uint16_t raw, bool& valid);
++
++// SMBus packet error code (CRC-8, polynomial 0x07) over `n` bytes, as the MLX90614 appends to a read.
++uint8_t smbus_pec(const uint8_t* data, uint8_t n);
++
+ // MPU6050 raw z-gyro value to 0.01 deg/s. The sensor runs at +/-500 deg/s: 65.5 LSB per deg/s.
+ // Rounded, and limited to the range of the int16 the protocol carries (+/-327 deg/s).
+ int16_t mpu_raw_to_cdps(int16_t raw);
+diff --git a/Firmware/IsoCare/lib/controller/pulse_detector.cpp b/Firmware/IsoCare/lib/controller/pulse_detector.cpp
+new file mode 100644
+index 0000000..9dbd4c2
+--- /dev/null
++++ b/Firmware/IsoCare/lib/controller/pulse_detector.cpp
+@@ -0,0 +1,147 @@
++#include "pulse_detector.h"
++
++namespace ctl {
++
++namespace {
++constexpr uint32_t kBlockMs = 1600;    // longer than the slowest beat interval (1.5 s), so a block always holds a beat
++constexpr uint16_t kRailLow = 4;       // a sample this low or lower is stuck at the bottom rail
++constexpr uint16_t kRailHigh = 4090;   // ... and this high or higher at the top rail
++constexpr uint8_t kMaxRailSamples = 5; // more than this in two blocks: saturated, not a pulse
++constexpr uint32_t kQuietMinMs = 150;  // after a beat, ignore the signal this long (before an interval is known)
++}  // namespace
++
++PulseDetector::PulseDetector(const PulseConfig& cfg) : c_(cfg) { reset(); }
++
++void PulseDetector::reset() {
++  started_ = false;
++  now_ms_ = 0;
++  filt_ = 0.0f;
++  block_start_ms_ = 0;
++  cur_min_ = cur_max_ = 0.0f;
++  prev_amp_ = 0.0f;
++  cur_rail_ = prev_rail_ = 0;
++  finger_ = false;
++  thresh_ = peak_ = trough_ = 2048.0f;
++  pulse_high_ = false;
++  have_beat_ = false;
++  last_beat_ms_ = 0;
++  last_ibi_ms_ = 0;
++  ibi_count_ = 0;
++  ibi_next_ = 0;
++  for (uint8_t i = 0; i < kMaxIbis; ++i) ibi_[i] = 0;
++}
++
++void PulseDetector::restart_beats(float threshold) {
++  thresh_ = peak_ = trough_ = threshold;
++  pulse_high_ = false;
++  have_beat_ = false;
++  last_ibi_ms_ = 0;
++  ibi_count_ = 0;
++  ibi_next_ = 0;
++}
++
++void PulseDetector::push_ibi(uint32_t ibi_ms) {
++  ibi_[ibi_next_] = ibi_ms;
++  ibi_next_ = static_cast<uint8_t>((ibi_next_ + 1) % kMaxIbis);
++  if (ibi_count_ < kMaxIbis) ++ibi_count_;
++  last_ibi_ms_ = ibi_ms;
++}
++
++void PulseDetector::add_sample(uint16_t raw, uint32_t now_ms) {
++  if (!started_) {
++    started_ = true;
++    filt_ = raw;
++    block_start_ms_ = now_ms;
++    cur_min_ = cur_max_ = filt_;
++  }
++  now_ms_ = now_ms;
++  filt_ += (static_cast<float>(raw) - filt_) * 0.25f;   // low-pass, about 8 Hz at 200 samples/s
++
++  // ---- finger: the size of the signal over the last one to two seconds
++  if (static_cast<uint32_t>(now_ms - block_start_ms_) >= kBlockMs) {
++    prev_amp_ = cur_max_ - cur_min_;
++    prev_rail_ = cur_rail_;
++    cur_min_ = cur_max_ = filt_;
++    cur_rail_ = 0;
++    block_start_ms_ = now_ms;
++  }
++  if (filt_ < cur_min_) cur_min_ = filt_;
++  if (filt_ > cur_max_) cur_max_ = filt_;
++  if (raw <= kRailLow || raw >= kRailHigh) {
++    if (cur_rail_ < 255) ++cur_rail_;
++  }
++
++  const float cur_amp = cur_max_ - cur_min_;
++  const float amp = cur_amp > prev_amp_ ? cur_amp : prev_amp_;
++  const bool finger_now = amp >= c_.min_amplitude && amp <= c_.max_amplitude &&
++                          (cur_rail_ + prev_rail_) <= kMaxRailSamples;
++
++  if (finger_now && !finger_) {
++    finger_ = true;
++    restart_beats((cur_min_ + cur_max_) * 0.5f);   // start with the threshold in the middle of what we see
++  } else if (!finger_now && finger_) {
++    finger_ = false;
++    restart_beats((cur_min_ + cur_max_) * 0.5f);
++  }
++  if (!finger_) return;
++
++  // ---- beats: the signal rising through an adaptive threshold
++  const uint32_t since_beat = have_beat_ ? static_cast<uint32_t>(now_ms - last_beat_ms_) : 0xFFFFFFFFu;
++  const uint32_t quiet = last_ibi_ms_ != 0 ? last_ibi_ms_ * 3 / 5 : kQuietMinMs;   // skip the dicrotic notch
++
++  if (filt_ < thresh_ && since_beat > quiet) {
++    if (filt_ < trough_) trough_ = filt_;
++  }
++  if (filt_ > thresh_ && filt_ > peak_) peak_ = filt_;
++
++  if (!pulse_high_ && filt_ > thresh_ && since_beat > c_.min_ibi_ms) {
++    pulse_high_ = true;
++    if (have_beat_) {
++      if (since_beat <= c_.max_ibi_ms) {
++        push_ibi(since_beat);
++      } else {
++        ibi_count_ = 0;       // too long since the last beat: the intervals so far mean nothing
++        ibi_next_ = 0;
++        last_ibi_ms_ = 0;
++      }
++    }
++    last_beat_ms_ = now_ms;
++    have_beat_ = true;
++  }
++
++  if (pulse_high_ && filt_ < thresh_) {
++    pulse_high_ = false;
++    const float swing = peak_ - trough_;
++    if (swing > 0.0f) thresh_ = trough_ + swing * 0.5f;
++    peak_ = trough_ = thresh_;
++  }
++
++  if (have_beat_ && static_cast<uint32_t>(now_ms - last_beat_ms_) > c_.lost_beat_ms) {
++    restart_beats((cur_min_ + cur_max_) * 0.5f);
++  }
++}
++
++PulseResult PulseDetector::result() const {
++  PulseResult r{finger_, false, 0};
++  if (!finger_ || ibi_count_ < c_.ibis_needed || ibi_count_ == 0) return r;
++
++  uint32_t sum = 0, lo = 0xFFFFFFFFu, hi = 0;
++  for (uint8_t i = 0; i < ibi_count_; ++i) {
++    sum += ibi_[i];
++    if (ibi_[i] < lo) lo = ibi_[i];
++    if (ibi_[i] > hi) hi = ibi_[i];
++  }
++  const uint32_t mean = sum / ibi_count_;
++  if (mean == 0) return r;
++  // Beats have stopped coming (the finger came off, or the signal is lost): the old average is stale.
++  if (have_beat_ && static_cast<uint32_t>(now_ms_ - last_beat_ms_) > mean * 2 + 300) return r;
++  if ((hi - lo) * 100u > mean * c_.max_spread_pct) return r;   // the intervals disagree: noise, not a pulse
++
++  const uint32_t bpm = (60000u + mean / 2) / mean;
++  if (bpm < 20 || bpm > 255) return r;
++  r.hr_valid = true;
++  r.bpm = static_cast<uint8_t>(bpm);
++  return r;
++}
++
++}  // namespace ctl
+diff --git a/Firmware/IsoCare/lib/controller/pulse_detector.h b/Firmware/IsoCare/lib/controller/pulse_detector.h
+new file mode 100644
+index 0000000..0f4e874
+--- /dev/null
++++ b/Firmware/IsoCare/lib/controller/pulse_detector.h
+@@ -0,0 +1,85 @@
++// pulse_detector.h - heart rate from the raw signal of the HW-827 pulse sensor.
++//
++// Pure logic, no Arduino headers, so it runs in the native unit tests with synthetic signals.
++//
++// The sensor gives an analog voltage that rises and falls with every pulse. The sensors task
++// reads it with the 12-bit ADC at a fixed rate (200 Hz) and feeds every sample to add_sample().
++//
++// How it works:
++//   * A light low-pass filter takes the ADC noise off.
++//   * "Finger": the peak-to-peak swing of the signal over the last 1 to 2 s must be big enough to
++//     be a pulse, but not so big (or pinned at a rail) that it cannot be one. A flat line means no
++//     finger; so does a signal stuck at 0 or 4095. This is judged over a 1.6 to 3.2 s window (it
++//     must hold a whole beat even at 40 bpm), so "finger removed" shows up after a few seconds;
++//     the heart rate itself is dropped sooner, as soon as beats stop arriving.
++//   * Beats: an adaptive threshold half way between the recent peak and trough. A beat is the
++//     signal rising through it, no sooner than min_ibi_ms after the last one. Between beats the
++//     threshold follows the signal size, so it copes with strong and weak signals and slow drift.
++//   * Heart rate: the average of the last few beat-to-beat intervals, valid only when there are
++//     enough of them and they agree with each other (an irregular signal is noise, not a pulse).
++//
++// There is no SpO2: this sensor has a single light channel.
++#pragma once
++#include <stdint.h>
++
++namespace ctl {
++
++struct PulseConfig {
++  uint16_t min_amplitude;    // peak-to-peak ADC counts below which there is no finger
++  uint16_t max_amplitude;    // peak-to-peak ADC counts above which it cannot be a pulse
++  uint16_t min_ibi_ms;       // shortest beat-to-beat interval accepted (300 ms = 200 bpm)
++  uint16_t max_ibi_ms;       // longest interval accepted (1500 ms = 40 bpm)
++  uint8_t ibis_needed;       // intervals in a row needed before a heart rate is reported
++  uint16_t lost_beat_ms;     // no beat for this long: start over
++  uint8_t max_spread_pct;    // longest minus shortest interval, in percent of their average
++};
++
++struct PulseResult {
++  bool finger;    // a pulse-sized signal is present
++  bool hr_valid;  // `bpm` can be used
++  uint8_t bpm;    // 0 unless hr_valid
++};
++
++class PulseDetector {
++ public:
++  explicit PulseDetector(const PulseConfig& cfg);
++
++  // One ADC sample (0..4095). Call at a steady rate; `now_ms` is the sample time.
++  void add_sample(uint16_t raw, uint32_t now_ms);
++
++  PulseResult result() const;
++
++  // Forget everything (a new measurement is starting).
++  void reset();
++
++ private:
++  static constexpr uint8_t kMaxIbis = 5;   // intervals kept for the average
++
++  void restart_beats(float threshold);
++  void push_ibi(uint32_t ibi_ms);
++
++  PulseConfig c_;
++
++  bool started_;
++  uint32_t now_ms_;            // time of the newest sample
++  float filt_;                 // the filtered signal
++
++  // Block statistics for finger detection: 1.6 s blocks, judged over the current and the last one.
++  uint32_t block_start_ms_;
++  float cur_min_, cur_max_;
++  float prev_amp_;
++  uint8_t cur_rail_, prev_rail_;   // samples stuck at a rail, in the current / last block
++  bool finger_;
++
++  // Beat detection.
++  float thresh_, peak_, trough_;
++  bool pulse_high_;
++  bool have_beat_;
++  uint32_t last_beat_ms_;
++  uint32_t last_ibi_ms_;
++  uint32_t ibi_[kMaxIbis];
++  uint8_t ibi_count_;          // how many of ibi_ are filled (0..kMaxIbis)
++  uint8_t ibi_next_;           // ring position
++};
++
++}  // namespace ctl
+diff --git a/Firmware/IsoCare/lib/protocol/message.cpp b/Firmware/IsoCare/lib/protocol/message.cpp
+index 92ffee1..ebf79df 100644
+--- a/Firmware/IsoCare/lib/protocol/message.cpp
++++ b/Firmware/IsoCare/lib/protocol/message.cpp
+@@ -29,6 +29,24 @@ AckStatus decode(const uint8_t* p, size_t len, DriveCmd& out) {
+   return AckStatus::Ok;
+ }
+ 
++// -------------------------------------------------------------- MeasureCmd
++
++size_t encode(const MeasureCmd& m, uint8_t* out, size_t cap) {
++  if (!room(out, cap, MeasureCmd::kPayloadLen)) return 0;
++  out[0] = static_cast<uint8_t>(m.action);
++  out[1] = m.sensor_mask;
++  return MeasureCmd::kPayloadLen;
++}
++
++AckStatus decode(const uint8_t* p, size_t len, MeasureCmd& out) {
++  if (!exact(p, len, MeasureCmd::kPayloadLen)) return AckStatus::BadPayload;
++  if (p[0] > static_cast<uint8_t>(MeasureAction::Start)) return AckStatus::BadPayload;  // action is 0 or 1
++  if ((p[1] & ~sensor_mask::kDefinedMask) != 0) return AckStatus::BadPayload;           // mask has 3 bits
++  out.action = static_cast<MeasureAction>(p[0]);
++  out.sensor_mask = p[1];
++  return AckStatus::Ok;
++}
++
+ // --------------------------------------------------------------- SystemCmd
+ 
+ size_t encode(const SystemCmd& m, uint8_t* out, size_t cap) {
+@@ -91,6 +109,28 @@ AckStatus decode(const uint8_t* p, size_t len, SensorData& out) {
+   return AckStatus::Ok;
+ }
+ 
++// ------------------------------------------------------------------ Vitals
++
++size_t encode(const Vitals& m, uint8_t* out, size_t cap) {
++  if (!room(out, cap, Vitals::kPayloadLen)) return 0;
++  out[0] = static_cast<uint8_t>(m.flags & vitals_flag::kDefinedMask);  // undefined bits go out as 0
++  out[1] = m.heart_rate_bpm;
++  out[2] = m.spo2_percent;
++  put_i16(out + 3, m.temp_ir_cdeg);
++  put_i16(out + 5, m.temp_contact_cdeg);
++  return Vitals::kPayloadLen;
++}
++
++AckStatus decode(const uint8_t* p, size_t len, Vitals& out) {
++  if (!exact(p, len, Vitals::kPayloadLen)) return AckStatus::BadPayload;
++  out.flags = p[0];
++  out.heart_rate_bpm = p[1];
++  out.spo2_percent = p[2];
++  out.temp_ir_cdeg = get_i16(p + 3);
++  out.temp_contact_cdeg = get_i16(p + 5);
++  return AckStatus::Ok;
++}
++
+ // ------------------------------------------------------------------ Status
+ 
+ size_t encode(const Status& m, uint8_t* out, size_t cap) {
+diff --git a/Firmware/IsoCare/lib/protocol/message.h b/Firmware/IsoCare/lib/protocol/message.h
+index cdde6ac..7ee0719 100644
+--- a/Firmware/IsoCare/lib/protocol/message.h
++++ b/Firmware/IsoCare/lib/protocol/message.h
+@@ -1,7 +1,8 @@
+ // message.h - typed messages on top of the frame layer (protocol.md sections 4 and 5).
+ //
+ // Slice 1 (the drive path): DRIVE_CMD, SYSTEM_CMD, ACK, SENSOR_DATA, STATUS.
+-// Slice 2 (later): DRAWER_CMD, MEASURE_CMD, VITALS, DRAWER_STATUS.
++// Slice 2a (the vitals path): MEASURE_CMD, VITALS.
++// Slice 2b (later): DRAWER_CMD, DRAWER_STATUS.
+ //
+ // Rules this layer follows:
+ //  * One plain struct per message, units in the field names. Nothing outside this
+@@ -42,12 +43,36 @@ enum class AckStatus : uint8_t {
+   Busy = 0x04,
+ };
+ 
++enum class MeasureAction : uint8_t {
++  Stop = 0,
++  Start = 1,
++};
++
+ enum class SystemCommand : uint8_t {
+   RecalibrateGyro = 0x01,
+   ClearFault = 0x02,
+   SoftReset = 0x03,
+ };
+ 
++// MEASURE_CMD sensor_mask bits (protocol.md section 4, 0x03). On this robot bit 0 is the pulse
++// sensor (HW-827, heart rate only, it replaced the MAX30102) and bit 2 has no sensor behind it.
++namespace sensor_mask {
++constexpr uint8_t kHeartRate = 1u << 0;
++constexpr uint8_t kIrTemp = 1u << 1;       // MLX90614
++constexpr uint8_t kContactTemp = 1u << 2;  // MAX30205: not fitted, the bit is accepted and ignored
++constexpr uint8_t kDefinedMask = 0x07;
++}  // namespace sensor_mask
++
++// VITALS flag bits (protocol.md section 5, 0x83).
++namespace vitals_flag {
++constexpr uint8_t kHrValid = 1u << 0;
++constexpr uint8_t kSpo2Valid = 1u << 1;         // never set on this robot: no SpO2 sensor
++constexpr uint8_t kIrTempValid = 1u << 2;
++constexpr uint8_t kContactTempValid = 1u << 3;  // never set on this robot: no MAX30205
++constexpr uint8_t kFingerDetected = 1u << 4;
++constexpr uint8_t kDefinedMask = 0x1F;
++}  // namespace vitals_flag
++
+ // SENSOR_DATA range value meaning "no valid reading".
+ constexpr uint16_t NO_RANGE = 0xFFFF;
+ 
+@@ -76,6 +101,14 @@ struct DriveCmd {
+   int16_t right_mmps;
+ };
+ 
++// Pi -> ESP32 (0x03). Start or stop the vitals measurement on the chosen sensors. LEN 2.
++struct MeasureCmd {
++  static constexpr MsgType kType = MsgType::MeasureCmd;
++  static constexpr size_t kPayloadLen = 2;
++  MeasureAction action;
++  uint8_t sensor_mask;  // sensor_mask::*
++};
++
+ // Pi -> ESP32 (0x04). LEN 1.
+ struct SystemCmd {
+   static constexpr MsgType kType = MsgType::SystemCmd;
+@@ -107,6 +140,19 @@ struct SensorData {
+   uint16_t range_right_mm;
+ };
+ 
++// ESP32 -> Pi (0x83). One vitals sample, 1 Hz while measuring. LEN 7.
++// A value is only usable if its valid flag (vitals_flag::*) is set; 0 in a field never means
++// "measured zero". Temperatures are in 0.01 deg C. encode() clears the undefined flag bits.
++struct Vitals {
++  static constexpr MsgType kType = MsgType::Vitals;
++  static constexpr size_t kPayloadLen = 7;
++  uint8_t flags;
++  uint8_t heart_rate_bpm;
++  uint8_t spo2_percent;
++  int16_t temp_ir_cdeg;
++  int16_t temp_contact_cdeg;
++};
++
+ // ESP32 -> Pi (0x85). Fault and safety flags (status_flag::*) plus battery voltage in
+ // mV (0 if no voltage sensing). LEN 4. encode() clears the reserved flag bits.
+ struct Status {
+@@ -123,15 +169,19 @@ struct Status {
+ // --------------------------------------------------------------------------
+ 
+ size_t encode(const DriveCmd& m, uint8_t* out, size_t cap);
++size_t encode(const MeasureCmd& m, uint8_t* out, size_t cap);
+ size_t encode(const SystemCmd& m, uint8_t* out, size_t cap);
+ size_t encode(const Ack& m, uint8_t* out, size_t cap);
+ size_t encode(const SensorData& m, uint8_t* out, size_t cap);
++size_t encode(const Vitals& m, uint8_t* out, size_t cap);
+ size_t encode(const Status& m, uint8_t* out, size_t cap);
+ 
+ AckStatus decode(const uint8_t* payload, size_t len, DriveCmd& out);
++AckStatus decode(const uint8_t* payload, size_t len, MeasureCmd& out);
+ AckStatus decode(const uint8_t* payload, size_t len, SystemCmd& out);
+ AckStatus decode(const uint8_t* payload, size_t len, Ack& out);
+ AckStatus decode(const uint8_t* payload, size_t len, SensorData& out);
++AckStatus decode(const uint8_t* payload, size_t len, Vitals& out);
+ AckStatus decode(const uint8_t* payload, size_t len, Status& out);
+ 
+ // True for the TYPEs the Pi may send to the ESP32 (0x01..0x04). A frame with a valid
+diff --git a/Firmware/IsoCare/src/main.cpp b/Firmware/IsoCare/src/main.cpp
+index 799f05c..024a6b8 100644
+--- a/Firmware/IsoCare/src/main.cpp
++++ b/Firmware/IsoCare/src/main.cpp
+@@ -6,7 +6,7 @@
+ // Three tasks, all pinned to core 1 (WiFi lives on core 0):
+ //   control (priority 3, fixed 100 Hz)  owns the Controller: watchdog, commands, data; drives the motors
+ //   comms   (priority 2, about 500 Hz)  owns the link: reads bytes, parses, writes frames
+-//   sensors (priority 1, about 1 kHz)   owns the sensor drivers (ultrasonics, MPU6050, INA219) and
++//   sensors (priority 1, about 1 kHz)   owns the sensor drivers (ultrasonics, MPU6050, INA219, pulse sensor, MLX90614) and
+ //                                       the motor failsafe (a second pair of eyes on the control task)
+ //
+ // Data between them moves ONLY through three queues:
+@@ -14,6 +14,7 @@
+ //   g_tx_q     anything -> comms    ctl::TxFrame  (a finished wire frame to send)
+ //   g_range_q  sensors -> control   ctl::Ranges   (length 1: only the LATEST ranges are kept)
+ //   g_i2c_q    sensors -> control   ctl::I2cReadings (length 1: only the LATEST gyro / battery values)
++//   g_vitals_q sensors -> control   ctl::VitalsReadings (length 1: only the LATEST heart rate / temperature)
+ #include <Arduino.h>
+ #include <freertos/FreeRTOS.h>
+ #include <freertos/queue.h>
+@@ -31,12 +32,14 @@
+ #include "i2c_sensors.h"
+ #include "motor.h"
+ #include "ultrasonic.h"
++#include "vitals_sensors.h"
+ 
+ // Queues copy items byte for byte, so the item types must be plain data.
+ static_assert(std::is_trivially_copyable<ctl::Event>::value, "Event must be copyable through a queue");
+ static_assert(std::is_trivially_copyable<ctl::TxFrame>::value, "TxFrame must be copyable through a queue");
+ static_assert(std::is_trivially_copyable<ctl::Ranges>::value, "Ranges must be copyable through a queue");
+ static_assert(std::is_trivially_copyable<ctl::I2cReadings>::value, "I2cReadings must be copyable through a queue");
++static_assert(std::is_trivially_copyable<ctl::VitalsReadings>::value, "VitalsReadings must be copyable through a queue");
+ 
+ namespace {
+ 
+@@ -44,6 +47,7 @@ QueueHandle_t g_cmd_q = nullptr;
+ QueueHandle_t g_tx_q = nullptr;
+ QueueHandle_t g_range_q = nullptr;
+ QueueHandle_t g_i2c_q = nullptr;
++QueueHandle_t g_vitals_q = nullptr;
+ 
+ ctl::ControllerConfig make_controller_config() {
+   ctl::ControllerConfig c{};
+@@ -61,6 +65,8 @@ ctl::ControllerConfig make_controller_config() {
+   c.gyro_cal_min_samples = cfg::GYRO_CAL_MIN_SAMPLES;
+   c.gyro_cal_max_spread_cdps = cfg::GYRO_CAL_MAX_SPREAD_CDPS;
+   c.i2c_stale_ms = cfg::I2C_STALE_MS;
++  c.vitals_period_ms = cfg::VITALS_PERIOD_MS;
++  c.vitals_stale_ms = cfg::VITALS_STALE_MS;
+   return c;
+ }
+ 
+@@ -97,6 +103,8 @@ void control_task(void*) {
+     if (xQueueReceive(g_range_q, &ranges, 0) == pdTRUE) controller.set_ranges(ranges, now);
+     ctl::I2cReadings i2c_readings;
+     if (xQueueReceive(g_i2c_q, &i2c_readings, 0) == pdTRUE) controller.set_i2c(i2c_readings, now);
++    ctl::VitalsReadings vitals_readings;
++    if (xQueueReceive(g_vitals_q, &vitals_readings, 0) == pdTRUE) controller.set_vitals(vitals_readings, now);
+ 
+     // 2. One control cycle.
+     ctl::TxBatch out;
+@@ -131,13 +139,17 @@ void control_task(void*) {
+ void sensors_task(void*) {
+   ultra::begin();   // here, so the echo interrupts are attached from this task
+   i2c::begin();
++  vitals::begin();   // after i2c::begin(): the MLX90614 is on that bus
+   ctl::Ranges ranges;
+   ctl::I2cReadings i2c_readings;
++  ctl::VitalsReadings vitals_readings;
+   for (;;) {
+     // A finished echo (or a timeout) replaces whatever ranges were waiting in the queue.
+     if (ultra::poll(micros(), ranges)) xQueueOverwrite(g_range_q, &ranges);
+     // A new gyro sample or battery reading replaces whatever I2C readings were waiting.
+     if (i2c::poll(millis(), i2c_readings)) xQueueOverwrite(g_i2c_q, &i2c_readings);
++    // Fresh pulse-sensor / thermometer readings replace whatever vitals readings were waiting.
++    if (vitals::poll(millis(), vitals_readings)) xQueueOverwrite(g_vitals_q, &vitals_readings);
+     // If the control task ever hangs, the motors must not keep running on their last duty.
+     motor::failsafe_check(millis());
+     vTaskDelay(pdMS_TO_TICKS(1));
+@@ -240,6 +252,7 @@ void setup() {
+   g_tx_q = xQueueCreate(cfg::TX_QUEUE_LEN, sizeof(ctl::TxFrame));
+   g_range_q = xQueueCreate(cfg::RANGE_QUEUE_LEN, sizeof(ctl::Ranges));
+   g_i2c_q = xQueueCreate(cfg::I2C_QUEUE_LEN, sizeof(ctl::I2cReadings));
++  g_vitals_q = xQueueCreate(cfg::VITALS_QUEUE_LEN, sizeof(ctl::VitalsReadings));
+ 
+   xTaskCreatePinnedToCore(control_task, "control", cfg::TASK_STACK_BYTES, nullptr, cfg::PRIO_CONTROL,
+                           nullptr, 1);
+diff --git a/Firmware/IsoCare/src/vitals_sensors.cpp b/Firmware/IsoCare/src/vitals_sensors.cpp
+new file mode 100644
+index 0000000..71b0ce2
+--- /dev/null
++++ b/Firmware/IsoCare/src/vitals_sensors.cpp
+@@ -0,0 +1,113 @@
++#include "vitals_sensors.h"
++
++#include <Arduino.h>
++#include <Wire.h>
++
++#include "config.h"
++#include "pins.h"
++#include "pulse_detector.h"
++
++namespace vitals {
++namespace {
++
++constexpr uint8_t kMlxObjectTemp1 = 0x07;   // RAM address of the object temperature (To1)
++
++ctl::PulseConfig make_pulse_config() {
++  ctl::PulseConfig c{};
++  c.min_amplitude = cfg::PULSE_MIN_AMPLITUDE;
++  c.max_amplitude = cfg::PULSE_MAX_AMPLITUDE;
++  c.min_ibi_ms = cfg::PULSE_MIN_IBI_MS;
++  c.max_ibi_ms = cfg::PULSE_MAX_IBI_MS;
++  c.ibis_needed = cfg::PULSE_IBIS_NEEDED;
++  c.lost_beat_ms = cfg::PULSE_LOST_BEAT_MS;
++  c.max_spread_pct = cfg::PULSE_MAX_SPREAD_PCT;
++  return c;
++}
++
++ctl::PulseDetector g_pulse(make_pulse_config());
++
++bool g_temp_ok = true;           // "answering" until it fails; the controller also checks for silence
++bool g_temp_valid = false;
++int16_t g_temp_cdeg = 0;
++uint8_t g_temp_fails = 0;
++
++uint32_t g_next_pulse_ms = 0;
++uint32_t g_next_temp_ms = 0;
++uint32_t g_next_publish_ms = 0;
++
++bool reached(uint32_t now, uint32_t t) { return static_cast<int32_t>(now - t) >= 0; }
++
++// Read the MLX90614 object temperature. The sensor sends the low byte, the high byte, then an
++// SMBus checksum over the whole exchange (address, command, address + read bit, data).
++// Returns false if the sensor does not answer or the checksum is wrong.
++bool read_mlx(int16_t& cdeg, bool& valid) {
++  const uint8_t addr = cfg::ADDR_MLX90614;
++  Wire.beginTransmission(addr);
++  Wire.write(kMlxObjectTemp1);
++  if (Wire.endTransmission(false) != 0) return false;
++  const uint8_t got = Wire.requestFrom(addr, static_cast<uint8_t>(3), static_cast<uint8_t>(true));
++  if (got != 3) {
++    while (Wire.available()) Wire.read();
++    return false;
++  }
++  const uint8_t lo = static_cast<uint8_t>(Wire.read());
++  const uint8_t hi = static_cast<uint8_t>(Wire.read());
++  const uint8_t pec = static_cast<uint8_t>(Wire.read());
++  const uint8_t check[5] = {static_cast<uint8_t>(addr << 1), kMlxObjectTemp1, static_cast<uint8_t>((addr << 1) | 1u), lo, hi};
++  if (ctl::smbus_pec(check, sizeof(check)) != pec) return false;
++  cdeg = ctl::mlx_raw_to_cdeg(static_cast<uint16_t>((static_cast<uint16_t>(hi) << 8) | lo), valid);
++  return true;
++}
++
++}  // namespace
++
++void begin() {
++  analogReadResolution(12);                                  // 0..4095
++  analogSetPinAttenuation(pins::PULSE_SIG, ADC_11db);        // the full 0..3.3 V range
++  pinMode(pins::PULSE_SIG, INPUT);
++
++  const uint32_t now = millis();
++  g_next_pulse_ms = now;
++  g_next_temp_ms = now + cfg::TEMP_SAMPLE_MS / 2;            // keep it out of the way of the pulse samples
++  g_next_publish_ms = now + cfg::VITALS_PUBLISH_MS;
++}
++
++bool poll(uint32_t now_ms, ctl::VitalsReadings& out) {
++  if (reached(now_ms, g_next_pulse_ms)) {
++    g_next_pulse_ms += cfg::PULSE_SAMPLE_MS;
++    if (reached(now_ms, g_next_pulse_ms)) g_next_pulse_ms = now_ms + cfg::PULSE_SAMPLE_MS;   // fell behind
++    g_pulse.add_sample(static_cast<uint16_t>(analogRead(pins::PULSE_SIG)), now_ms);
++  }
++
++  if (reached(now_ms, g_next_temp_ms)) {
++    g_next_temp_ms += cfg::TEMP_SAMPLE_MS;
++    if (reached(now_ms, g_next_temp_ms)) g_next_temp_ms = now_ms + cfg::TEMP_SAMPLE_MS;
++    int16_t cdeg = 0;
++    bool valid = false;
++    if (read_mlx(cdeg, valid)) {
++      g_temp_fails = 0;
++      g_temp_ok = true;
++      g_temp_valid = valid;
++      g_temp_cdeg = valid ? cdeg : 0;
++    } else if (++g_temp_fails >= cfg::TEMP_FAIL_LIMIT) {
++      g_temp_fails = cfg::TEMP_FAIL_LIMIT;
++      g_temp_ok = false;
++      g_temp_valid = false;
++      g_temp_cdeg = 0;
++    }
++  }
++
++  if (!reached(now_ms, g_next_publish_ms)) return false;
++  g_next_publish_ms = now_ms + cfg::VITALS_PUBLISH_MS;
++
++  const ctl::PulseResult p = g_pulse.result();
++  out.finger = p.finger;
++  out.hr_valid = p.hr_valid;
++  out.bpm = p.bpm;
++  out.temp_valid = g_temp_valid;
++  out.temp_cdeg = g_temp_cdeg;
++  out.temp_sensor_ok = g_temp_ok;
++  return true;
++}
++
++}  // namespace vitals
+diff --git a/Firmware/IsoCare/src/vitals_sensors.h b/Firmware/IsoCare/src/vitals_sensors.h
+new file mode 100644
+index 0000000..7a0dc5c
+--- /dev/null
++++ b/Firmware/IsoCare/src/vitals_sensors.h
+@@ -0,0 +1,23 @@
++// vitals_sensors.h - the vitals sensors the sensors task owns:
++//   * HW-827 pulse sensor (analog, GPIO PULSE_SIG): sampled at 200 Hz, heart rate by PulseDetector
++//   * MLX90614 forehead thermometer (I2C): read at 4 Hz with the SMBus checksum verified
++//
++// Both run all the time and the newest values go to the control task every VITALS_PUBLISH_MS.
++// The controller decides what to report: only while a MEASURE_CMD start is active.
++// (Running the pulse detector all the time means a heart rate is ready quickly when a
++// measurement starts with the finger already on the sensor.)
++//
++// The I2C bus is set up by i2c::begin(), so call this one after it.
++#pragma once
++#include <stdint.h>
++
++#include "i2c_readings.h"
++
++namespace vitals {
++
++void begin();
++
++// Call often (about every millisecond). Returns true when a fresh set of readings is ready.
++bool poll(uint32_t now_ms, ctl::VitalsReadings& out);
++
++}  // namespace vitals
+diff --git a/Firmware/IsoCare/test/test_control/test_control.cpp b/Firmware/IsoCare/test/test_control/test_control.cpp
+index e845220..3ff601f 100644
+--- a/Firmware/IsoCare/test/test_control/test_control.cpp
++++ b/Firmware/IsoCare/test/test_control/test_control.cpp
+@@ -38,6 +38,8 @@ static ControllerConfig test_config() {
+   c.gyro_cal_min_samples = 20;
+   c.gyro_cal_max_spread_cdps = 300;
+   c.i2c_stale_ms = 0;                    // off by default; see imu_config()
++  c.vitals_period_ms = 1000;
++  c.vitals_stale_ms = 0;                 // off by default; see vitals_config()
+   return c;
+ }
+ 
+@@ -53,6 +55,12 @@ static Event system_cmd(proto::SystemCommand c) {
+   e.system = proto::SystemCmd{c};
+   return e;
+ }
++static Event measure_cmd(proto::MeasureAction a, uint8_t mask) {
++  Event e{};
++  e.kind = Event::Kind::Measure;
++  e.measure = proto::MeasureCmd{a, mask};
++  return e;
++}
+ static Event link_lost() {
+   Event e{};
+   e.kind = Event::Kind::LinkLost;
+@@ -63,7 +71,8 @@ static Event link_lost() {
+ struct Harness {
+   Controller ctl;
+   uint32_t now;
+-  int sensor_count = 0, status_count = 0, ack_count = 0;
++  int sensor_count = 0, status_count = 0, ack_count = 0, vitals_count = 0;
++  proto::Vitals last_vitals{};
+   proto::SensorData last_sensor{};
+   proto::Status last_status{};
+   proto::Ack last_ack{};
+@@ -81,6 +90,9 @@ struct Harness {
+       } else if (type == static_cast<uint8_t>(proto::MsgType::Status)) {
+         TEST_ASSERT_TRUE(proto::decode(payload, len, last_status) == AckStatus::Ok);
+         ++status_count;
++      } else if (type == static_cast<uint8_t>(proto::MsgType::Vitals)) {
++        TEST_ASSERT_TRUE(proto::decode(payload, len, last_vitals) == AckStatus::Ok);
++        ++vitals_count;
+       } else if (type == static_cast<uint8_t>(proto::MsgType::Ack)) {
+         TEST_ASSERT_TRUE(proto::decode(payload, len, last_ack) == AckStatus::Ok);
+         ++ack_count;
+@@ -113,6 +125,15 @@ struct Harness {
+       now += 10;
+     }
+   }
++  // Vitals readings as the sensors task would hand them over (every 200 ms).
++  VitalsReadings vit{false, false, 0, false, 0, true};
++  void run_vitals(uint32_t ms) {
++    for (uint32_t t = 0; t < ms; t += 10) {
++      if (t % 200 == 0) ctl.set_vitals(vit, now);
++      step();
++      now += 10;
++    }
++  }
+   // I2C readings as the sensors task would hand them over (one new gyro sample every 10 ms).
+   I2cReadings i2c{0, 0, true, 0};
+   // Steps every 10 ms for `ms`: each step publishes a new raw gyro sample, alternating between
+@@ -146,6 +167,16 @@ static ControllerConfig imu_config(bool cal_at_boot) {
+   return c;
+ }
+ 
++// Vitals tests: a silent sensors task is a fault after 1 s.
++static ControllerConfig vitals_config() {
++  ControllerConfig c = test_config();
++  c.vitals_stale_ms = 1000;
++  return c;
++}
++
++namespace vf = proto::vitals_flag;
++namespace sm = proto::sensor_mask;
++
+ // The real timing: no-echo hold 3 s, silent sensors 2 s.
+ static ControllerConfig real_config() {
+   ControllerConfig c = test_config();
+@@ -192,9 +223,35 @@ void test_dispatch_bad_system_cmd_gets_bad_payload_ack() {
+   TEST_ASSERT_TRUE(d.reply && d.ack.status == AckStatus::BadPayload);
+ }
+ 
++void test_dispatch_valid_measure_cmd_gives_event() {
++  const uint8_t payload[] = {0x01, 0x03};   // start, heart rate + IR temperature
++  Dispatch d = dispatch(make_frame(0x03, payload, 2));
++  TEST_ASSERT_FALSE(d.reply);                 // the ACK comes from the controller
++  TEST_ASSERT_TRUE(d.event.kind == Event::Kind::Measure);
++  TEST_ASSERT_TRUE(d.event.measure.action == proto::MeasureAction::Start);
++  TEST_ASSERT_EQUAL_UINT8(0x03, d.event.measure.sensor_mask);
++}
++
++void test_dispatch_bad_measure_cmd_gets_bad_payload_ack() {
++  const uint8_t bad_action[] = {0x02, 0x01};
++  Dispatch d = dispatch(make_frame(0x03, bad_action, 2));
++  TEST_ASSERT_TRUE(d.event.kind == Event::Kind::None);
++  TEST_ASSERT_TRUE(d.reply);
++  TEST_ASSERT_EQUAL_UINT8(0x03, d.ack.acked_type);
++  TEST_ASSERT_TRUE(d.ack.status == AckStatus::BadPayload);
++
++  const uint8_t bad_mask[] = {0x01, 0x08};
++  d = dispatch(make_frame(0x03, bad_mask, 2));
++  TEST_ASSERT_TRUE(d.reply && d.ack.status == AckStatus::BadPayload);
++
++  const uint8_t short_payload[] = {0x01};
++  d = dispatch(make_frame(0x03, short_payload, 1));
++  TEST_ASSERT_TRUE(d.reply && d.ack.status == AckStatus::BadPayload);
++}
++
+ void test_dispatch_unknown_and_unimplemented_types_get_unknown_type_ack() {
+   const uint8_t payload[] = {0x00, 0x00, 0x00};
+-  const uint8_t types[] = {0x00, 0x02, 0x03, 0x05, 0x7F, 0x81, 0x82, 0xFF};  // 0x02/0x03: slice 2
++  const uint8_t types[] = {0x00, 0x02, 0x05, 0x7F, 0x81, 0x82, 0xFF};  // 0x02: drawer, slice 2b
+   for (uint8_t t : types) {
+     Dispatch d = dispatch(make_frame(t, payload, 3));
+     TEST_ASSERT_TRUE_MESSAGE(d.reply, "must reply");
+@@ -709,12 +766,203 @@ void test_battery_is_zero_when_there_is_no_reading_or_the_readings_stop() {
+   TEST_ASSERT_EQUAL_UINT16(0, h.last_status.battery_mv);
+ }
+ 
++// ----------------------------------------------------------------- vitals
++
++void test_measure_start_is_acked_and_vitals_start_at_once() {
++  Harness h(0, vitals_config());
++  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate | sm::kIrTemp));
++  TEST_ASSERT_EQUAL_UINT8(0x03, h.last_ack.acked_type);
++  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::Ok);
++  TEST_ASSERT_TRUE(h.ctl.measuring());
++  h.step();
++  TEST_ASSERT_EQUAL_INT(1, h.vitals_count);                            // the first VITALS needs no waiting
++}
++
++void test_vitals_come_once_a_second_while_measuring() {
++  Harness h(0, vitals_config());
++  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate));
++  h.run_vitals(3100);                                                  // t = 0, 1000, 2000, 3000
++  TEST_ASSERT_EQUAL_INT(4, h.vitals_count);
++}
++
++void test_no_vitals_when_not_measuring() {
++  Harness h(0, vitals_config());
++  h.vit = VitalsReadings{true, true, 72, true, 3640, true};
++  h.run_vitals(3100);
++  TEST_ASSERT_EQUAL_INT(0, h.vitals_count);
++  TEST_ASSERT_FALSE(h.ctl.measuring());
++}
++
++void test_measure_stop_is_acked_and_ends_the_vitals() {
++  Harness h(0, vitals_config());
++  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate));
++  h.run_vitals(1100);
++  const int before = h.vitals_count;
++  h.send(measure_cmd(proto::MeasureAction::Stop, 0));
++  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::Ok);
++  TEST_ASSERT_FALSE(h.ctl.measuring());
++  h.run_vitals(3000);
++  TEST_ASSERT_EQUAL_INT(before, h.vitals_count);
++}
++
++void test_stop_without_a_measurement_is_fine() {
++  Harness h(0, vitals_config());
++  h.send(measure_cmd(proto::MeasureAction::Stop, 0));
++  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::Ok);
++}
++
++void test_start_with_an_empty_mask_is_refused_as_bad_payload() {
++  Harness h(0, vitals_config());
++  h.send(measure_cmd(proto::MeasureAction::Start, 0));
++  TEST_ASSERT_EQUAL_UINT8(0x03, h.last_ack.acked_type);
++  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::BadPayload);
++  TEST_ASSERT_FALSE(h.ctl.measuring());
++}
++
++void test_vitals_carry_heart_rate_and_temperature_with_their_flags() {
++  Harness h(0, vitals_config());
++  h.vit = VitalsReadings{true, true, 72, true, 3640, true};
++  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate | sm::kIrTemp));
++  h.run_vitals(100);
++  TEST_ASSERT_EQUAL_UINT8(vf::kHrValid | vf::kIrTempValid | vf::kFingerDetected, h.last_vitals.flags);
++  TEST_ASSERT_EQUAL_UINT8(72, h.last_vitals.heart_rate_bpm);
++  TEST_ASSERT_EQUAL_INT16(3640, h.last_vitals.temp_ir_cdeg);
++  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.spo2_percent);              // no SpO2 sensor: never valid
++  TEST_ASSERT_EQUAL_INT16(0, h.last_vitals.temp_contact_cdeg);
++  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.flags & (vf::kSpo2Valid | vf::kContactTempValid));
++}
++
++void test_only_the_requested_sensors_are_reported() {
++  Harness h(0, vitals_config());
++  h.vit = VitalsReadings{true, true, 72, true, 3640, true};
++  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate));
++  h.run_vitals(100);
++  TEST_ASSERT_EQUAL_UINT8(vf::kHrValid | vf::kFingerDetected, h.last_vitals.flags);
++  TEST_ASSERT_EQUAL_INT16(0, h.last_vitals.temp_ir_cdeg);
++
++  Harness t(0, vitals_config());
++  t.vit = VitalsReadings{true, true, 72, true, 3640, true};
++  t.send(measure_cmd(proto::MeasureAction::Start, sm::kIrTemp));
++  t.run_vitals(100);
++  TEST_ASSERT_EQUAL_UINT8(vf::kIrTempValid, t.last_vitals.flags);
++  TEST_ASSERT_EQUAL_UINT8(0, t.last_vitals.heart_rate_bpm);
++}
++
++void test_the_unfitted_contact_temperature_sensor_gives_nothing() {
++  Harness h(0, vitals_config());
++  h.vit = VitalsReadings{true, true, 72, true, 3640, true};
++  h.send(measure_cmd(proto::MeasureAction::Start, sm::kContactTemp));
++  h.run_vitals(100);
++  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.flags);
++  TEST_ASSERT_BITS_LOW(sf::kVitalsFault, h.ctl.flags());              // asking for it is not a fault
++}
++
++void test_finger_without_a_heart_rate_is_only_a_finger() {
++  Harness h(0, vitals_config());
++  h.vit = VitalsReadings{true, false, 0, true, 3500, true};
++  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate));
++  h.run_vitals(100);
++  TEST_ASSERT_EQUAL_UINT8(vf::kFingerDetected, h.last_vitals.flags);
++  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.heart_rate_bpm);
++}
++
++void test_a_heart_rate_without_a_finger_is_not_passed_on() {
++  Harness h(0, vitals_config());
++  h.vit = VitalsReadings{false, true, 72, false, 0, true};
++  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate));
++  h.run_vitals(100);
++  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.flags);
++  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.heart_rate_bpm);
++}
++
++void test_an_implausible_temperature_is_not_flagged_valid() {
++  Harness h(0, vitals_config());
++  h.vit = VitalsReadings{false, false, 0, false, 0, true};            // the sensor answered, the value was rejected
++  h.send(measure_cmd(proto::MeasureAction::Start, sm::kIrTemp));
++  h.run_vitals(100);
++  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.flags);
++  TEST_ASSERT_BITS_LOW(sf::kVitalsFault, h.ctl.flags());              // an odd reading is not a dead sensor
++}
++
++void test_a_temperature_sensor_that_does_not_answer_is_a_vitals_fault() {
++  Harness h(0, vitals_config());
++  h.vit = VitalsReadings{true, true, 72, false, 0, false};
++  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate | sm::kIrTemp));
++  const int before = h.status_count;
++  h.run_vitals(100);
++  TEST_ASSERT_TRUE(h.ctl.vitals_fault());
++  TEST_ASSERT_BITS_HIGH(sf::kVitalsFault, h.last_status.flags);
++  TEST_ASSERT_TRUE(h.status_count > before);                           // STATUS goes out at once
++  TEST_ASSERT_EQUAL_UINT8(vf::kHrValid | vf::kFingerDetected, h.last_vitals.flags);   // the heart rate still works
++  h.vit.temp_sensor_ok = true;
++  h.vit.temp_valid = true;
++  h.vit.temp_cdeg = 3600;
++  h.run_vitals(400);
++  TEST_ASSERT_FALSE(h.ctl.vitals_fault());
++  TEST_ASSERT_BITS_LOW(sf::kVitalsFault, h.last_status.flags);
++}
++
++void test_a_dead_temperature_sensor_is_not_a_fault_when_only_heart_rate_is_measured() {
++  Harness h(0, vitals_config());
++  h.vit = VitalsReadings{true, true, 72, false, 0, false};
++  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate));
++  h.run_vitals(500);
++  TEST_ASSERT_FALSE(h.ctl.vitals_fault());
++}
++
++void test_no_vitals_fault_while_not_measuring() {
++  Harness h(0, vitals_config());
++  h.vit = VitalsReadings{false, false, 0, false, 0, false};
++  h.run_vitals(1500);
++  TEST_ASSERT_FALSE(h.ctl.vitals_fault());
++}
++
++void test_a_silent_sensors_task_is_a_vitals_fault_with_nothing_valid() {
++  Harness h(0, vitals_config());
++  h.vit = VitalsReadings{true, true, 72, true, 3640, true};
++  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate | sm::kIrTemp));
++  h.run_vitals(500);
++  TEST_ASSERT_EQUAL_UINT8(vf::kHrValid | vf::kIrTempValid | vf::kFingerDetected, h.last_vitals.flags);
++  h.run(1600, false);                                                  // the readings stop (last at 0.4 s); stale from 1.4 s; the VITALS at 2.0 s shows it
++  TEST_ASSERT_TRUE(h.ctl.vitals_fault());
++  TEST_ASSERT_EQUAL_UINT8(0, h.last_vitals.flags);                     // old values are not repeated as if they were current
++  h.run_vitals(1000);                                                  // readings are back; the next VITALS (3.0 s) carries them
++  TEST_ASSERT_FALSE(h.ctl.vitals_fault());
++  TEST_ASSERT_EQUAL_UINT8(vf::kHrValid | vf::kIrTempValid | vf::kFingerDetected, h.last_vitals.flags);
++}
++
++void test_a_second_start_changes_the_mask_but_keeps_the_schedule() {
++  Harness h(0, vitals_config());
++  h.vit = VitalsReadings{true, true, 72, true, 3640, true};
++  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate));
++  h.run_vitals(500);
++  TEST_ASSERT_EQUAL_INT(1, h.vitals_count);
++  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate | sm::kIrTemp));
++  TEST_ASSERT_TRUE(h.last_ack.status == AckStatus::Ok);
++  h.run_vitals(400);                                                   // 0.9 s since the first VITALS: nothing yet
++  TEST_ASSERT_EQUAL_INT(1, h.vitals_count);
++  h.run_vitals(200);                                                   // 1.1 s: the next one, now with temperature
++  TEST_ASSERT_EQUAL_INT(2, h.vitals_count);
++  TEST_ASSERT_BITS_HIGH(vf::kIrTempValid, h.last_vitals.flags);
++}
++
++void test_measuring_does_not_disturb_driving_or_the_obstacle_rule() {
++  Harness h(0, vitals_config());
++  h.vit = VitalsReadings{true, true, 72, true, 3640, true};
++  h.send(measure_cmd(proto::MeasureAction::Start, sm::kHeartRate | sm::kIrTemp));
++  h.run(500, true, 200, 200);
++  TEST_ASSERT_EQUAL_INT16(200, h.ctl.left_out_mmps());
++  TEST_ASSERT_TRUE(h.sensor_count >= 25);                              // SENSOR_DATA stays at 50 Hz
++}
++
+ int main(int, char**) {
+   UNITY_BEGIN();
+   RUN_TEST(test_dispatch_valid_drive_gives_event_and_no_ack);
+   RUN_TEST(test_dispatch_malformed_drive_is_dropped_silently);
+   RUN_TEST(test_dispatch_valid_system_cmd_gives_event);
+   RUN_TEST(test_dispatch_bad_system_cmd_gets_bad_payload_ack);
++  RUN_TEST(test_dispatch_valid_measure_cmd_gives_event);
++  RUN_TEST(test_dispatch_bad_measure_cmd_gets_bad_payload_ack);
+   RUN_TEST(test_dispatch_unknown_and_unimplemented_types_get_unknown_type_ack);
+   RUN_TEST(test_first_step_announces_itself);
+   RUN_TEST(test_sensor_data_is_50_hz);
+@@ -732,6 +980,24 @@ int main(int, char**) {
+   RUN_TEST(test_gyro_recalibration_flow);
+   RUN_TEST(test_clear_fault_and_soft_reset);
+   RUN_TEST(test_events_with_kind_none_do_nothing);
++  RUN_TEST(test_measure_start_is_acked_and_vitals_start_at_once);
++  RUN_TEST(test_vitals_come_once_a_second_while_measuring);
++  RUN_TEST(test_no_vitals_when_not_measuring);
++  RUN_TEST(test_measure_stop_is_acked_and_ends_the_vitals);
++  RUN_TEST(test_stop_without_a_measurement_is_fine);
++  RUN_TEST(test_start_with_an_empty_mask_is_refused_as_bad_payload);
++  RUN_TEST(test_vitals_carry_heart_rate_and_temperature_with_their_flags);
++  RUN_TEST(test_only_the_requested_sensors_are_reported);
++  RUN_TEST(test_the_unfitted_contact_temperature_sensor_gives_nothing);
++  RUN_TEST(test_finger_without_a_heart_rate_is_only_a_finger);
++  RUN_TEST(test_a_heart_rate_without_a_finger_is_not_passed_on);
++  RUN_TEST(test_an_implausible_temperature_is_not_flagged_valid);
++  RUN_TEST(test_a_temperature_sensor_that_does_not_answer_is_a_vitals_fault);
++  RUN_TEST(test_a_dead_temperature_sensor_is_not_a_fault_when_only_heart_rate_is_measured);
++  RUN_TEST(test_no_vitals_fault_while_not_measuring);
++  RUN_TEST(test_a_silent_sensors_task_is_a_vitals_fault_with_nothing_valid);
++  RUN_TEST(test_a_second_start_changes_the_mask_but_keeps_the_schedule);
++  RUN_TEST(test_measuring_does_not_disturb_driving_or_the_obstacle_rule);
+   RUN_TEST(test_gyro_rate_passes_through_when_there_is_no_bias);
+   RUN_TEST(test_gyro_calibration_runs_at_boot_when_switched_on);
+   RUN_TEST(test_no_calibration_at_boot_when_switched_off);
+diff --git a/Firmware/IsoCare/test/test_i2c_readings/test_i2c_readings.cpp b/Firmware/IsoCare/test/test_i2c_readings/test_i2c_readings.cpp
+index a0b60ef..fb506be 100644
+--- a/Firmware/IsoCare/test/test_i2c_readings/test_i2c_readings.cpp
++++ b/Firmware/IsoCare/test/test_i2c_readings/test_i2c_readings.cpp
+@@ -48,6 +48,70 @@ void test_battery_register_edge_values() {
+   TEST_ASSERT_EQUAL_UINT16(32764, ina219_bus_to_mv(0xFFF8, valid));   // top of the register (8191 x 4 mV), no flags
+ }
+ 
++// ------------------------------------------------------------------ MLX90614
++
++void test_mlx_raw_converts_in_002_kelvin_steps() {
++  bool valid = false;
++  TEST_ASSERT_EQUAL_INT16(3425, mlx_raw_to_cdeg(0x3C0A, valid));   // 15370 x 0.02 K = 307.40 K = 34.25 C
++  TEST_ASSERT_TRUE(valid);
++  TEST_ASSERT_EQUAL_INT16(3169, mlx_raw_to_cdeg(0x3B8A, valid));   // 31.69 C
++  TEST_ASSERT_TRUE(valid);
++  TEST_ASSERT_EQUAL_INT16(3589, mlx_raw_to_cdeg(0x3C5C, valid));   // 35.89 C
++  TEST_ASSERT_TRUE(valid);
++}
++
++void test_mlx_error_flag_means_invalid() {
++  bool valid = true;
++  TEST_ASSERT_EQUAL_INT16(0, mlx_raw_to_cdeg(0x8000 | 0x3C0A, valid));
++  TEST_ASSERT_FALSE(valid);
++  mlx_raw_to_cdeg(0xFFFF, valid);
++  TEST_ASSERT_FALSE(valid);
++}
++
++void test_mlx_values_outside_a_believable_range_are_invalid() {
++  bool valid = true;
++  mlx_raw_to_cdeg(0, valid);                                       // 0 K
++  TEST_ASSERT_FALSE(valid);
++  mlx_raw_to_cdeg(11657, valid);                                   // -40.01 C
++  TEST_ASSERT_FALSE(valid);
++  TEST_ASSERT_EQUAL_INT16(-3999, mlx_raw_to_cdeg(11658, valid));   // -39.99 C
++  TEST_ASSERT_TRUE(valid);
++  TEST_ASSERT_EQUAL_INT16(11999, mlx_raw_to_cdeg(19657, valid));   // 119.99 C
++  TEST_ASSERT_TRUE(valid);
++  mlx_raw_to_cdeg(19658, valid);                                   // 120.01 C
++  TEST_ASSERT_FALSE(valid);
++}
++
++// ----------------------------------------------------------------------- PEC
++
++void test_pec_matches_the_standard_crc8_check_value() {
++  const uint8_t digits[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
++  TEST_ASSERT_EQUAL_HEX8(0xF4, smbus_pec(digits, sizeof(digits)));  // the published check value of CRC-8 / poly 0x07
++  TEST_ASSERT_EQUAL_HEX8(0x00, smbus_pec(digits, 0));
++}
++
++// Vectors computed independently in Python: address 0x5A, register 0x07, then the two data bytes.
++void test_pec_of_an_mlx90614_read() {
++  const uint8_t a[] = {0xB4, 0x07, 0xB5, 0x8A, 0x3B};
++  TEST_ASSERT_EQUAL_HEX8(0x93, smbus_pec(a, sizeof(a)));
++  const uint8_t b[] = {0xB4, 0x07, 0xB5, 0x0A, 0x3C};
++  TEST_ASSERT_EQUAL_HEX8(0x30, smbus_pec(b, sizeof(b)));
++  const uint8_t c[] = {0xB4, 0x07, 0xB5, 0x00, 0x00};
++  TEST_ASSERT_EQUAL_HEX8(0x06, smbus_pec(c, sizeof(c)));
++}
++
++void test_pec_changes_when_a_bit_flips() {
++  uint8_t a[] = {0xB4, 0x07, 0xB5, 0x8A, 0x3B};
++  const uint8_t good = smbus_pec(a, sizeof(a));
++  for (uint8_t i = 0; i < sizeof(a); ++i) {
++    for (uint8_t bit = 0; bit < 8; ++bit) {
++      a[i] ^= static_cast<uint8_t>(1u << bit);
++      TEST_ASSERT_TRUE(smbus_pec(a, sizeof(a)) != good);
++      a[i] ^= static_cast<uint8_t>(1u << bit);
++    }
++  }
++}
++
+ int main(int, char**) {
+   UNITY_BEGIN();
+   RUN_TEST(test_gyro_raw_converts_at_65_5_lsb_per_dps);
+@@ -56,5 +120,11 @@ int main(int, char**) {
+   RUN_TEST(test_battery_register_is_in_4_mv_steps);
+   RUN_TEST(test_battery_overflow_flag_means_no_valid_reading);
+   RUN_TEST(test_battery_register_edge_values);
++  RUN_TEST(test_mlx_raw_converts_in_002_kelvin_steps);
++  RUN_TEST(test_mlx_error_flag_means_invalid);
++  RUN_TEST(test_mlx_values_outside_a_believable_range_are_invalid);
++  RUN_TEST(test_pec_matches_the_standard_crc8_check_value);
++  RUN_TEST(test_pec_of_an_mlx90614_read);
++  RUN_TEST(test_pec_changes_when_a_bit_flips);
+   return UNITY_END();
+ }
+diff --git a/Firmware/IsoCare/test/test_messages/golden_frames.h b/Firmware/IsoCare/test/test_messages/golden_frames.h
+index 7be70e6..b7cffdb 100644
+--- a/Firmware/IsoCare/test/test_messages/golden_frames.h
++++ b/Firmware/IsoCare/test/test_messages/golden_frames.h
+@@ -40,6 +40,25 @@ static const GoldenSensor GOLDEN_SENSOR[] = {
+     {"byte_order", -1, 1, 16909060, -1, 1, 256, 513, {0xAA, 0x82, 0x14, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01, 0x01, 0x02, 0x03, 0x04, 0xFF, 0xFF, 0x00, 0x01, 0x01, 0x00, 0x02, 0x01, 0x90}},
+ };
+ 
++struct GoldenMeasure { const char* name; uint8_t action; uint8_t sensor_mask; uint8_t frame[6]; };
++static const GoldenMeasure GOLDEN_MEASURE[] = {
++    {"start_hr", 1, 1, {0xAA, 0x03, 0x02, 0x01, 0x01, 0x01}},
++    {"start_all", 1, 7, {0xAA, 0x03, 0x02, 0x01, 0x07, 0x07}},
++    {"start_ir_temp", 1, 2, {0xAA, 0x03, 0x02, 0x01, 0x02, 0x02}},
++    {"stop", 0, 0, {0xAA, 0x03, 0x02, 0x00, 0x00, 0x01}},
++    {"stop_all", 0, 7, {0xAA, 0x03, 0x02, 0x00, 0x07, 0x06}},
++};
++
++struct GoldenVitals { const char* name; uint8_t flags; uint8_t hr; uint8_t spo2; int16_t temp_ir; int16_t temp_contact; uint8_t frame[11]; };
++static const GoldenVitals GOLDEN_VITALS[] = {
++    {"nothing_valid", 0, 0, 0, 0, 0, {0xAA, 0x83, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x84}},
++    {"hr_and_temp", 21, 72, 0, 3640, 0, {0xAA, 0x83, 0x07, 0x15, 0x48, 0x00, 0x0E, 0x38, 0x00, 0x00, 0xEF}},
++    {"finger_no_hr", 16, 0, 0, 0, 0, {0xAA, 0x83, 0x07, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x94}},
++    {"temp_only", 4, 0, 0, 3512, 0, {0xAA, 0x83, 0x07, 0x04, 0x00, 0x00, 0x0D, 0xB8, 0x00, 0x00, 0x35}},
++    {"all_flags", 31, 255, 100, -1, 32767, {0xAA, 0x83, 0x07, 0x1F, 0xFF, 0x64, 0xFF, 0xFF, 0x7F, 0xFF, 0x80}},
++    {"byte_order", 1, 1, 2, 258, -2, {0xAA, 0x83, 0x07, 0x01, 0x01, 0x02, 0x01, 0x02, 0xFF, 0xFE, 0x84}},
++};
++
+ struct GoldenStatus { const char* name; uint16_t flags; uint16_t battery_mv; uint8_t frame[8]; };
+ static const GoldenStatus GOLDEN_STATUS[] = {
+     {"clear", 0, 0, {0xAA, 0x85, 0x04, 0x00, 0x00, 0x00, 0x00, 0x81}},
+diff --git a/Firmware/IsoCare/test/test_messages/test_messages.cpp b/Firmware/IsoCare/test/test_messages/test_messages.cpp
+index fd6ebef..8a334fc 100644
+--- a/Firmware/IsoCare/test/test_messages/test_messages.cpp
++++ b/Firmware/IsoCare/test/test_messages/test_messages.cpp
+@@ -137,6 +137,39 @@ void test_status_matches_golden() {
+   }
+ }
+ 
++void test_measure_matches_golden() {
++  for (size_t i = 0; i < COUNT_OF(GOLDEN_MEASURE); ++i) {
++    const GoldenMeasure& g = GOLDEN_MEASURE[i];
++    uint8_t out[MAX_FRAME];
++    const size_t n = build_message_frame(MeasureCmd{static_cast<MeasureAction>(g.action), g.sensor_mask}, out, sizeof(out));
++    TEST_ASSERT_EQUAL_UINT32_MESSAGE(sizeof(g.frame), n, g.name);
++    TEST_ASSERT_EQUAL_UINT8_ARRAY_MESSAGE(g.frame, out, n, g.name);
++
++    MeasureCmd d{};
++    TEST_ASSERT_TRUE_MESSAGE(is_ok(decode(g.frame + 3, g.frame[2], d)), g.name);
++    TEST_ASSERT_EQUAL_UINT8_MESSAGE(g.action, static_cast<uint8_t>(d.action), g.name);
++    TEST_ASSERT_EQUAL_UINT8_MESSAGE(g.sensor_mask, d.sensor_mask, g.name);
++  }
++}
++
++void test_vitals_matches_golden() {
++  for (size_t i = 0; i < COUNT_OF(GOLDEN_VITALS); ++i) {
++    const GoldenVitals& g = GOLDEN_VITALS[i];
++    uint8_t out[MAX_FRAME];
++    const size_t n = build_message_frame(Vitals{g.flags, g.hr, g.spo2, g.temp_ir, g.temp_contact}, out, sizeof(out));
++    TEST_ASSERT_EQUAL_UINT32_MESSAGE(sizeof(g.frame), n, g.name);
++    TEST_ASSERT_EQUAL_UINT8_ARRAY_MESSAGE(g.frame, out, n, g.name);
++
++    Vitals d{};
++    TEST_ASSERT_TRUE_MESSAGE(is_ok(decode(g.frame + 3, g.frame[2], d)), g.name);
++    TEST_ASSERT_EQUAL_UINT8_MESSAGE(g.flags, d.flags, g.name);
++    TEST_ASSERT_EQUAL_UINT8_MESSAGE(g.hr, d.heart_rate_bpm, g.name);
++    TEST_ASSERT_EQUAL_UINT8_MESSAGE(g.spo2, d.spo2_percent, g.name);
++    TEST_ASSERT_EQUAL_INT16_MESSAGE(g.temp_ir, d.temp_ir_cdeg, g.name);
++    TEST_ASSERT_EQUAL_INT16_MESSAGE(g.temp_contact, d.temp_contact_cdeg, g.name);
++  }
++}
++
+ // The three vectors printed in protocol.md section 9 that belong to this slice.
+ void test_protocol_md_vectors() {
+   uint8_t out[MAX_FRAME];
+@@ -169,9 +202,11 @@ static void expect_length_checked(const char* name) {
+ 
+ void test_decode_checks_exact_length() {
+   expect_length_checked<DriveCmd>("DriveCmd");
++  expect_length_checked<MeasureCmd>("MeasureCmd");
+   expect_length_checked<SystemCmd>("SystemCmd");
+   expect_length_checked<Ack>("Ack");
+   expect_length_checked<SensorData>("SensorData");
++  expect_length_checked<Vitals>("Vitals");
+   expect_length_checked<Status>("Status");
+ }
+ 
+@@ -183,6 +218,26 @@ void test_system_cmd_rejects_unknown_values() {
+   for (uint8_t v : good) TEST_ASSERT_TRUE(is_ok(decode(&v, 1, m)));
+ }
+ 
++void test_measure_cmd_rejects_unknown_action_and_mask_bits() {
++  MeasureCmd m{};
++  const uint8_t bad_action[] = {0x02, 0x01};
++  TEST_ASSERT_TRUE(decode(bad_action, 2, m) == AckStatus::BadPayload);
++  const uint8_t bad_action2[] = {0xFF, 0x01};
++  TEST_ASSERT_TRUE(decode(bad_action2, 2, m) == AckStatus::BadPayload);
++  const uint8_t bad_mask[] = {0x01, 0x08};     // bit 3 does not exist
++  TEST_ASSERT_TRUE(decode(bad_mask, 2, m) == AckStatus::BadPayload);
++  const uint8_t bad_mask2[] = {0x01, 0xF1};
++  TEST_ASSERT_TRUE(decode(bad_mask2, 2, m) == AckStatus::BadPayload);
++  const uint8_t good[][2] = {{0x00, 0x00}, {0x01, 0x07}, {0x01, 0x01}, {0x00, 0x04}};
++  for (const auto& g : good) TEST_ASSERT_TRUE(is_ok(decode(g, 2, m)));
++}
++
++void test_vitals_undefined_flag_bits_are_sent_as_zero() {
++  uint8_t out[16];
++  TEST_ASSERT_EQUAL_UINT32(7, encode(Vitals{0xFF, 1, 2, 3, 4}, out, sizeof(out)));
++  TEST_ASSERT_EQUAL_UINT8(0x1F, out[0]);
++}
++
+ void test_ack_rejects_unknown_status() {
+   Ack m{0x55, AckStatus::Busy};
+   const uint8_t bad[] = {0x02, 0x05};  // status 5 does not exist
+@@ -237,6 +292,19 @@ static bool via_parser(const uint8_t* frame, size_t n, Msg& out) {
+   return is_ok(decode(p.frame().payload, p.frame().len, out));
+ }
+ 
++void test_measure_and_vitals_survive_the_parser() {
++  for (size_t i = 0; i < COUNT_OF(GOLDEN_MEASURE); ++i) {
++    MeasureCmd d{};
++    TEST_ASSERT_TRUE_MESSAGE(via_parser(GOLDEN_MEASURE[i].frame, sizeof(GOLDEN_MEASURE[i].frame), d), GOLDEN_MEASURE[i].name);
++    TEST_ASSERT_EQUAL_UINT8_MESSAGE(GOLDEN_MEASURE[i].sensor_mask, d.sensor_mask, GOLDEN_MEASURE[i].name);
++  }
++  for (size_t i = 0; i < COUNT_OF(GOLDEN_VITALS); ++i) {
++    Vitals d{};
++    TEST_ASSERT_TRUE_MESSAGE(via_parser(GOLDEN_VITALS[i].frame, sizeof(GOLDEN_VITALS[i].frame), d), GOLDEN_VITALS[i].name);
++    TEST_ASSERT_EQUAL_INT16_MESSAGE(GOLDEN_VITALS[i].temp_ir, d.temp_ir_cdeg, GOLDEN_VITALS[i].name);
++  }
++}
++
+ void test_golden_frames_survive_the_parser() {
+   for (size_t i = 0; i < COUNT_OF(GOLDEN_DRIVE); ++i) {
+     DriveCmd d{};
+@@ -278,14 +346,19 @@ int main(int, char**) {
+   RUN_TEST(test_ack_matches_golden);
+   RUN_TEST(test_sensor_data_matches_golden);
+   RUN_TEST(test_status_matches_golden);
++  RUN_TEST(test_measure_matches_golden);
++  RUN_TEST(test_vitals_matches_golden);
+   RUN_TEST(test_protocol_md_vectors);
+   RUN_TEST(test_decode_checks_exact_length);
+   RUN_TEST(test_system_cmd_rejects_unknown_values);
++  RUN_TEST(test_measure_cmd_rejects_unknown_action_and_mask_bits);
++  RUN_TEST(test_vitals_undefined_flag_bits_are_sent_as_zero);
+   RUN_TEST(test_ack_rejects_unknown_status);
+   RUN_TEST(test_failed_decode_leaves_output_untouched);
+   RUN_TEST(test_status_reserved_bits_are_sent_as_zero);
+   RUN_TEST(test_encode_refuses_small_buffers);
+   RUN_TEST(test_command_type_check);
+   RUN_TEST(test_golden_frames_survive_the_parser);
++  RUN_TEST(test_measure_and_vitals_survive_the_parser);
+   return UNITY_END();
+ }
+diff --git a/Firmware/IsoCare/test/test_pulse_detector/test_pulse_detector.cpp b/Firmware/IsoCare/test/test_pulse_detector/test_pulse_detector.cpp
+new file mode 100644
+index 0000000..c4b50b3
+--- /dev/null
++++ b/Firmware/IsoCare/test/test_pulse_detector/test_pulse_detector.cpp
+@@ -0,0 +1,262 @@
++// Unit tests for lib/controller/pulse_detector, driven by synthetic pulse signals.
++// Run with: pio test -e native
++#include <math.h>
++#include <stdlib.h>
++#include <unity.h>
++
++#include <vector>
++
++#include "pulse_detector.h"
++
++using namespace ctl;
++
++void setUp() {}
++void tearDown() {}
++
++static PulseConfig config() {
++  PulseConfig c{};
++  c.min_amplitude = 100;
++  c.max_amplitude = 3500;
++  c.min_ibi_ms = 300;
++  c.max_ibi_ms = 1500;
++  c.ibis_needed = 4;
++  c.lost_beat_ms = 3000;
++  c.max_spread_pct = 30;
++  return c;
++}
++
++// ---- a synthetic sensor: one pulse shape per beat time, plus a base level and ADC noise ------
++
++static uint32_t g_rng = 12345;
++static int noise(int amplitude) {   // uniform in [-amplitude, +amplitude], repeatable
++  g_rng = g_rng * 1664525u + 1013904223u;
++  return amplitude == 0 ? 0 : static_cast<int>((g_rng >> 8) % (2 * amplitude + 1)) - amplitude;
++}
++
++// One beat: a sharp systolic peak, then a smaller bump (the dicrotic wave).
++static double beat_shape(double dt_s) {
++  if (dt_s < 0.0 || dt_s > 0.8) return 0.0;
++  const double a = (dt_s - 0.10) / 0.045;
++  const double b = (dt_s - 0.38) / 0.07;
++  return exp(-a * a) + 0.30 * exp(-b * b);
++}
++
++struct Sensor {
++  PulseDetector det;
++  uint32_t now_ms = 0;
++  std::vector<double> beats_s;   // beat start times, seconds
++  Sensor() : det(config()) {}
++
++  // Run for `ms`, with beats at `bpm` (regular), the given peak-to-peak size, base level and noise.
++  void run_regular(double bpm, uint32_t ms, int amp, int base, int noise_amp, double wander = 0.0) {
++    const double period = 60.0 / bpm;
++    for (uint32_t t = 0; t < ms; t += 5) {
++      const double ts = now_ms / 1000.0;
++      // the beat that started most recently, and the one before it (its tail can still be showing)
++      const double k = floor(ts / period);
++      double v = beat_shape(ts - k * period) + beat_shape(ts - (k - 1) * period);
++      double raw = base + amp * v + wander * sin(2.0 * M_PI * 0.1 * ts) + noise(noise_amp);
++      if (raw < 0) raw = 0;
++      if (raw > 4095) raw = 4095;
++      det.add_sample(static_cast<uint16_t>(raw), now_ms);
++      now_ms += 5;
++    }
++  }
++
++  // Run with beats at the given intervals (ms), repeated, to make an irregular rhythm.
++  void run_intervals(const std::vector<int>& intervals_ms, uint32_t ms, int amp, int base, int noise_amp) {
++    // build the beat times covering [now, now+ms]
++    std::vector<double> beats;
++    double t = now_ms / 1000.0 - 1.0;
++    size_t i = 0;
++    while (t < (now_ms + ms) / 1000.0 + 1.0) {
++      beats.push_back(t);
++      t += intervals_ms[i++ % intervals_ms.size()] / 1000.0;
++    }
++    for (uint32_t u = 0; u < ms; u += 5) {
++      const double ts = now_ms / 1000.0;
++      double v = 0.0;
++      for (double b : beats) v += beat_shape(ts - b);
++      double raw = base + amp * v + noise(noise_amp);
++      if (raw < 0) raw = 0;
++      if (raw > 4095) raw = 4095;
++      det.add_sample(static_cast<uint16_t>(raw), now_ms);
++      now_ms += 5;
++    }
++  }
++
++  void run_flat(uint32_t ms, int level, int noise_amp) {
++    for (uint32_t t = 0; t < ms; t += 5) {
++      double raw = level + noise(noise_amp);
++      if (raw < 0) raw = 0;
++      if (raw > 4095) raw = 4095;
++      det.add_sample(static_cast<uint16_t>(raw), now_ms);
++      now_ms += 5;
++    }
++  }
++};
++
++// ------------------------------------------------------------------ heart rate
++
++void test_regular_pulses_give_the_right_heart_rate() {
++  const double rates[] = {50, 60, 72, 90, 100, 120, 140};
++  for (double bpm : rates) {
++    Sensor s;
++    s.run_regular(bpm, 14000, 300, 2000, 15);
++    const PulseResult r = s.det.result();
++    TEST_ASSERT_TRUE_MESSAGE(r.finger, "finger");
++    TEST_ASSERT_TRUE_MESSAGE(r.hr_valid, "hr_valid");
++    TEST_ASSERT_INT_WITHIN_MESSAGE(2, static_cast<int>(bpm), r.bpm, "bpm");
++  }
++}
++
++void test_a_weak_signal_still_works() {
++  Sensor s;
++  s.run_regular(72, 14000, 150, 2000, 8);
++  const PulseResult r = s.det.result();
++  TEST_ASSERT_TRUE(r.hr_valid);
++  TEST_ASSERT_INT_WITHIN(2, 72, r.bpm);
++}
++
++void test_a_strong_signal_still_works() {
++  Sensor s;
++  s.run_regular(72, 14000, 1500, 2000, 20);
++  const PulseResult r = s.det.result();
++  TEST_ASSERT_TRUE(r.hr_valid);
++  TEST_ASSERT_INT_WITHIN(2, 72, r.bpm);
++}
++
++void test_noise_on_the_adc_is_tolerated() {
++  Sensor s;
++  s.run_regular(75, 16000, 300, 2000, 30);
++  const PulseResult r = s.det.result();
++  TEST_ASSERT_TRUE(r.hr_valid);
++  TEST_ASSERT_INT_WITHIN(3, 75, r.bpm);
++}
++
++void test_slow_baseline_drift_is_tolerated() {
++  Sensor s;
++  s.run_regular(72, 18000, 300, 2000, 15, 100.0);   // the level wanders by +/-100 counts at 0.1 Hz
++  const PulseResult r = s.det.result();
++  TEST_ASSERT_TRUE(r.hr_valid);
++  TEST_ASSERT_INT_WITHIN(3, 72, r.bpm);
++}
++
++void test_no_heart_rate_in_the_first_seconds() {
++  Sensor s;
++  s.run_regular(72, 1500, 300, 2000, 15);
++  TEST_ASSERT_FALSE(s.det.result().hr_valid);          // needs several beats before it commits to a number
++}
++
++void test_a_heart_rate_appears_within_ten_seconds() {
++  Sensor s;
++  s.run_regular(72, 10000, 300, 2000, 15);
++  TEST_ASSERT_TRUE(s.det.result().hr_valid);
++}
++
++// ---------------------------------------------------------------------- finger
++
++void test_flat_signal_means_no_finger() {
++  Sensor s;
++  s.run_flat(5000, 2000, 20);
++  const PulseResult r = s.det.result();
++  TEST_ASSERT_FALSE(r.finger);
++  TEST_ASSERT_FALSE(r.hr_valid);
++  TEST_ASSERT_EQUAL_UINT8(0, r.bpm);
++}
++
++void test_a_signal_too_small_to_be_a_pulse_means_no_finger() {
++  Sensor s;
++  s.run_regular(72, 8000, 30, 2000, 5);
++  TEST_ASSERT_FALSE(s.det.result().finger);
++  TEST_ASSERT_FALSE(s.det.result().hr_valid);
++}
++
++void test_signal_pinned_at_a_rail_means_no_finger() {
++  Sensor hi;
++  hi.run_flat(4000, 4095, 0);
++  TEST_ASSERT_FALSE(hi.det.result().finger);
++  Sensor lo;
++  lo.run_flat(4000, 0, 0);
++  TEST_ASSERT_FALSE(lo.det.result().finger);
++}
++
++void test_a_clipping_signal_is_not_a_pulse() {
++  Sensor s;
++  s.run_regular(72, 8000, 6000, 2000, 10);              // far too big: it hits both rails
++  TEST_ASSERT_FALSE(s.det.result().hr_valid);
++}
++
++void test_a_signal_clipping_at_the_top_rail_is_not_trusted() {
++  Sensor s;
++  s.run_regular(72, 10000, 500, 3950, 10);              // size is believable, but every beat is flattened at 4095
++  TEST_ASSERT_FALSE(s.det.result().finger);
++  TEST_ASSERT_FALSE(s.det.result().hr_valid);
++}
++
++void test_taking_the_finger_off_ends_the_reading() {
++  Sensor s;
++  s.run_regular(72, 14000, 300, 2000, 15);
++  TEST_ASSERT_TRUE(s.det.result().hr_valid);
++  s.run_flat(2500, 2000, 15);                          // the heart rate goes first: beats stopped arriving
++  TEST_ASSERT_FALSE(s.det.result().hr_valid);
++  TEST_ASSERT_EQUAL_UINT8(0, s.det.result().bpm);
++  s.run_flat(1500, 2000, 15);                          // the finger flag follows once the window has cleared
++  TEST_ASSERT_FALSE(s.det.result().finger);
++  TEST_ASSERT_FALSE(s.det.result().hr_valid);
++}
++
++void test_putting_the_finger_on_later_works() {
++  Sensor s;
++  s.run_flat(4000, 2000, 15);
++  TEST_ASSERT_FALSE(s.det.result().finger);
++  s.run_regular(80, 12000, 300, 2000, 15);
++  TEST_ASSERT_TRUE(s.det.result().hr_valid);
++  TEST_ASSERT_INT_WITHIN(2, 80, s.det.result().bpm);
++}
++
++// ------------------------------------------------------------ irregular and reset
++
++void test_an_irregular_rhythm_is_not_reported_as_a_heart_rate() {
++  Sensor s;
++  s.run_intervals({600, 1200, 700, 1100, 650, 1250}, 20000, 300, 2000, 15);
++  TEST_ASSERT_FALSE(s.det.result().hr_valid);
++}
++
++void test_normal_variation_between_beats_is_accepted() {
++  Sensor s;
++  s.run_intervals({800, 830, 790, 850, 810, 780}, 16000, 300, 2000, 15);   // about 74 bpm, a few percent apart
++  TEST_ASSERT_TRUE(s.det.result().hr_valid);
++  TEST_ASSERT_INT_WITHIN(3, 74, s.det.result().bpm);
++}
++
++void test_reset_forgets_the_reading() {
++  Sensor s;
++  s.run_regular(72, 14000, 300, 2000, 15);
++  TEST_ASSERT_TRUE(s.det.result().hr_valid);
++  s.det.reset();
++  TEST_ASSERT_FALSE(s.det.result().finger);
++  TEST_ASSERT_FALSE(s.det.result().hr_valid);
++}
++
++int main(int, char**) {
++  UNITY_BEGIN();
++  RUN_TEST(test_regular_pulses_give_the_right_heart_rate);
++  RUN_TEST(test_a_weak_signal_still_works);
++  RUN_TEST(test_a_strong_signal_still_works);
++  RUN_TEST(test_noise_on_the_adc_is_tolerated);
++  RUN_TEST(test_slow_baseline_drift_is_tolerated);
++  RUN_TEST(test_no_heart_rate_in_the_first_seconds);
++  RUN_TEST(test_a_heart_rate_appears_within_ten_seconds);
++  RUN_TEST(test_flat_signal_means_no_finger);
++  RUN_TEST(test_a_signal_too_small_to_be_a_pulse_means_no_finger);
++  RUN_TEST(test_signal_pinned_at_a_rail_means_no_finger);
++  RUN_TEST(test_a_clipping_signal_is_not_a_pulse);
++  RUN_TEST(test_a_signal_clipping_at_the_top_rail_is_not_trusted);
++  RUN_TEST(test_taking_the_finger_off_ends_the_reading);
++  RUN_TEST(test_putting_the_finger_on_later_works);
++  RUN_TEST(test_an_irregular_rhythm_is_not_reported_as_a_heart_rate);
++  RUN_TEST(test_normal_variation_between_beats_is_accepted);
++  RUN_TEST(test_reset_forgets_the_reading);
++  return UNITY_END();
++}
+diff --git a/Firmware/IsoCare/tools/gen_golden.py b/Firmware/IsoCare/tools/gen_golden.py
+index 3226e91..c15311a 100644
+--- a/Firmware/IsoCare/tools/gen_golden.py
++++ b/Firmware/IsoCare/tools/gen_golden.py
+@@ -91,6 +91,24 @@ def main():
+          [(n, tuple(none if v is None else v for v in f), codec.SensorData(*f).to_frame())
+           for n, f in sensor])
+ 
++    measure = [('start_hr', codec.MeasureAction.START, 0x01), ('start_all', codec.MeasureAction.START, 0x07),
++               ('start_ir_temp', codec.MeasureAction.START, 0x02), ('stop', codec.MeasureAction.STOP, 0x00),
++               ('stop_all', codec.MeasureAction.STOP, 0x07)]
++    emit('GOLDEN_MEASURE', 'GoldenMeasure', [('uint8_t', 'action'), ('uint8_t', 'sensor_mask')],
++         [(n, (int(a), m), codec.MeasureCmd(a, m).to_frame()) for n, a, m in measure])
++
++    vf = codec.VitalsFlag
++    vitals = [('nothing_valid', 0, 0, 0, 0, 0),
++              ('hr_and_temp', int(vf.HR_VALID | vf.IR_TEMP_VALID | vf.FINGER_DETECTED), 72, 0, 3640, 0),
++              ('finger_no_hr', int(vf.FINGER_DETECTED), 0, 0, 0, 0),
++              ('temp_only', int(vf.IR_TEMP_VALID), 0, 0, 3512, 0),
++              ('all_flags', 0x1F, 255, 100, -1, 32767),
++              ('byte_order', int(vf.HR_VALID), 1, 2, 0x0102, -2)]
++    emit('GOLDEN_VITALS', 'GoldenVitals',
++         [('uint8_t', 'flags'), ('uint8_t', 'hr'), ('uint8_t', 'spo2'), ('int16_t', 'temp_ir'),
++          ('int16_t', 'temp_contact')],
++         [(n, f, codec.Vitals(*f).to_frame()) for n, *f in vitals])
++
+     flag = codec.StatusFlag
+     status = [('clear', 0, 0), ('estop_obst_stop', int(flag.ESTOP | flag.OBST_STOP), 12100),
+               ('all_defined_flags', 0x00FF, 65535), ('watchdog', int(flag.WATCHDOG), 10500),

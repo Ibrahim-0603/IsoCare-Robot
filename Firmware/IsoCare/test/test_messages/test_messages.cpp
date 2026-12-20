@@ -137,6 +137,39 @@ void test_status_matches_golden() {
   }
 }
 
+void test_measure_matches_golden() {
+  for (size_t i = 0; i < COUNT_OF(GOLDEN_MEASURE); ++i) {
+    const GoldenMeasure& g = GOLDEN_MEASURE[i];
+    uint8_t out[MAX_FRAME];
+    const size_t n = build_message_frame(MeasureCmd{static_cast<MeasureAction>(g.action), g.sensor_mask}, out, sizeof(out));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(sizeof(g.frame), n, g.name);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY_MESSAGE(g.frame, out, n, g.name);
+
+    MeasureCmd d{};
+    TEST_ASSERT_TRUE_MESSAGE(is_ok(decode(g.frame + 3, g.frame[2], d)), g.name);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(g.action, static_cast<uint8_t>(d.action), g.name);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(g.sensor_mask, d.sensor_mask, g.name);
+  }
+}
+
+void test_vitals_matches_golden() {
+  for (size_t i = 0; i < COUNT_OF(GOLDEN_VITALS); ++i) {
+    const GoldenVitals& g = GOLDEN_VITALS[i];
+    uint8_t out[MAX_FRAME];
+    const size_t n = build_message_frame(Vitals{g.flags, g.hr, g.spo2, g.temp_ir, g.temp_contact}, out, sizeof(out));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(sizeof(g.frame), n, g.name);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY_MESSAGE(g.frame, out, n, g.name);
+
+    Vitals d{};
+    TEST_ASSERT_TRUE_MESSAGE(is_ok(decode(g.frame + 3, g.frame[2], d)), g.name);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(g.flags, d.flags, g.name);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(g.hr, d.heart_rate_bpm, g.name);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(g.spo2, d.spo2_percent, g.name);
+    TEST_ASSERT_EQUAL_INT16_MESSAGE(g.temp_ir, d.temp_ir_cdeg, g.name);
+    TEST_ASSERT_EQUAL_INT16_MESSAGE(g.temp_contact, d.temp_contact_cdeg, g.name);
+  }
+}
+
 // The three vectors printed in protocol.md section 9 that belong to this slice.
 void test_protocol_md_vectors() {
   uint8_t out[MAX_FRAME];
@@ -169,9 +202,11 @@ static void expect_length_checked(const char* name) {
 
 void test_decode_checks_exact_length() {
   expect_length_checked<DriveCmd>("DriveCmd");
+  expect_length_checked<MeasureCmd>("MeasureCmd");
   expect_length_checked<SystemCmd>("SystemCmd");
   expect_length_checked<Ack>("Ack");
   expect_length_checked<SensorData>("SensorData");
+  expect_length_checked<Vitals>("Vitals");
   expect_length_checked<Status>("Status");
 }
 
@@ -181,6 +216,26 @@ void test_system_cmd_rejects_unknown_values() {
   for (uint8_t v : bad) TEST_ASSERT_TRUE(decode(&v, 1, m) == AckStatus::BadPayload);
   const uint8_t good[] = {0x01, 0x02, 0x03};
   for (uint8_t v : good) TEST_ASSERT_TRUE(is_ok(decode(&v, 1, m)));
+}
+
+void test_measure_cmd_rejects_unknown_action_and_mask_bits() {
+  MeasureCmd m{};
+  const uint8_t bad_action[] = {0x02, 0x01};
+  TEST_ASSERT_TRUE(decode(bad_action, 2, m) == AckStatus::BadPayload);
+  const uint8_t bad_action2[] = {0xFF, 0x01};
+  TEST_ASSERT_TRUE(decode(bad_action2, 2, m) == AckStatus::BadPayload);
+  const uint8_t bad_mask[] = {0x01, 0x08};     // bit 3 does not exist
+  TEST_ASSERT_TRUE(decode(bad_mask, 2, m) == AckStatus::BadPayload);
+  const uint8_t bad_mask2[] = {0x01, 0xF1};
+  TEST_ASSERT_TRUE(decode(bad_mask2, 2, m) == AckStatus::BadPayload);
+  const uint8_t good[][2] = {{0x00, 0x00}, {0x01, 0x07}, {0x01, 0x01}, {0x00, 0x04}};
+  for (const auto& g : good) TEST_ASSERT_TRUE(is_ok(decode(g, 2, m)));
+}
+
+void test_vitals_undefined_flag_bits_are_sent_as_zero() {
+  uint8_t out[16];
+  TEST_ASSERT_EQUAL_UINT32(7, encode(Vitals{0xFF, 1, 2, 3, 4}, out, sizeof(out)));
+  TEST_ASSERT_EQUAL_UINT8(0x1F, out[0]);
 }
 
 void test_ack_rejects_unknown_status() {
@@ -237,6 +292,19 @@ static bool via_parser(const uint8_t* frame, size_t n, Msg& out) {
   return is_ok(decode(p.frame().payload, p.frame().len, out));
 }
 
+void test_measure_and_vitals_survive_the_parser() {
+  for (size_t i = 0; i < COUNT_OF(GOLDEN_MEASURE); ++i) {
+    MeasureCmd d{};
+    TEST_ASSERT_TRUE_MESSAGE(via_parser(GOLDEN_MEASURE[i].frame, sizeof(GOLDEN_MEASURE[i].frame), d), GOLDEN_MEASURE[i].name);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(GOLDEN_MEASURE[i].sensor_mask, d.sensor_mask, GOLDEN_MEASURE[i].name);
+  }
+  for (size_t i = 0; i < COUNT_OF(GOLDEN_VITALS); ++i) {
+    Vitals d{};
+    TEST_ASSERT_TRUE_MESSAGE(via_parser(GOLDEN_VITALS[i].frame, sizeof(GOLDEN_VITALS[i].frame), d), GOLDEN_VITALS[i].name);
+    TEST_ASSERT_EQUAL_INT16_MESSAGE(GOLDEN_VITALS[i].temp_ir, d.temp_ir_cdeg, GOLDEN_VITALS[i].name);
+  }
+}
+
 void test_golden_frames_survive_the_parser() {
   for (size_t i = 0; i < COUNT_OF(GOLDEN_DRIVE); ++i) {
     DriveCmd d{};
@@ -278,14 +346,19 @@ int main(int, char**) {
   RUN_TEST(test_ack_matches_golden);
   RUN_TEST(test_sensor_data_matches_golden);
   RUN_TEST(test_status_matches_golden);
+  RUN_TEST(test_measure_matches_golden);
+  RUN_TEST(test_vitals_matches_golden);
   RUN_TEST(test_protocol_md_vectors);
   RUN_TEST(test_decode_checks_exact_length);
   RUN_TEST(test_system_cmd_rejects_unknown_values);
+  RUN_TEST(test_measure_cmd_rejects_unknown_action_and_mask_bits);
+  RUN_TEST(test_vitals_undefined_flag_bits_are_sent_as_zero);
   RUN_TEST(test_ack_rejects_unknown_status);
   RUN_TEST(test_failed_decode_leaves_output_untouched);
   RUN_TEST(test_status_reserved_bits_are_sent_as_zero);
   RUN_TEST(test_encode_refuses_small_buffers);
   RUN_TEST(test_command_type_check);
   RUN_TEST(test_golden_frames_survive_the_parser);
+  RUN_TEST(test_measure_and_vitals_survive_the_parser);
   return UNITY_END();
 }

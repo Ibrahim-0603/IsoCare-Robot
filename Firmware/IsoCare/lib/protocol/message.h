@@ -1,7 +1,8 @@
 // message.h - typed messages on top of the frame layer (protocol.md sections 4 and 5).
 //
 // Slice 1 (the drive path): DRIVE_CMD, SYSTEM_CMD, ACK, SENSOR_DATA, STATUS.
-// Slice 2 (later): DRAWER_CMD, MEASURE_CMD, VITALS, DRAWER_STATUS.
+// Slice 2a (the vitals path): MEASURE_CMD, VITALS.
+// Slice 2b (later): DRAWER_CMD, DRAWER_STATUS.
 //
 // Rules this layer follows:
 //  * One plain struct per message, units in the field names. Nothing outside this
@@ -42,11 +43,35 @@ enum class AckStatus : uint8_t {
   Busy = 0x04,
 };
 
+enum class MeasureAction : uint8_t {
+  Stop = 0,
+  Start = 1,
+};
+
 enum class SystemCommand : uint8_t {
   RecalibrateGyro = 0x01,
   ClearFault = 0x02,
   SoftReset = 0x03,
 };
+
+// MEASURE_CMD sensor_mask bits (protocol.md section 4, 0x03). On this robot bit 0 is the pulse
+// sensor (HW-827, heart rate only, it replaced the MAX30102) and bit 2 has no sensor behind it.
+namespace sensor_mask {
+constexpr uint8_t kHeartRate = 1u << 0;
+constexpr uint8_t kIrTemp = 1u << 1;       // MLX90614
+constexpr uint8_t kContactTemp = 1u << 2;  // MAX30205: not fitted, the bit is accepted and ignored
+constexpr uint8_t kDefinedMask = 0x07;
+}  // namespace sensor_mask
+
+// VITALS flag bits (protocol.md section 5, 0x83).
+namespace vitals_flag {
+constexpr uint8_t kHrValid = 1u << 0;
+constexpr uint8_t kSpo2Valid = 1u << 1;         // never set on this robot: no SpO2 sensor
+constexpr uint8_t kIrTempValid = 1u << 2;
+constexpr uint8_t kContactTempValid = 1u << 3;  // never set on this robot: no MAX30205
+constexpr uint8_t kFingerDetected = 1u << 4;
+constexpr uint8_t kDefinedMask = 0x1F;
+}  // namespace vitals_flag
 
 // SENSOR_DATA range value meaning "no valid reading".
 constexpr uint16_t NO_RANGE = 0xFFFF;
@@ -74,6 +99,14 @@ struct DriveCmd {
   static constexpr size_t kPayloadLen = 4;
   int16_t left_mmps;
   int16_t right_mmps;
+};
+
+// Pi -> ESP32 (0x03). Start or stop the vitals measurement on the chosen sensors. LEN 2.
+struct MeasureCmd {
+  static constexpr MsgType kType = MsgType::MeasureCmd;
+  static constexpr size_t kPayloadLen = 2;
+  MeasureAction action;
+  uint8_t sensor_mask;  // sensor_mask::*
 };
 
 // Pi -> ESP32 (0x04). LEN 1.
@@ -107,6 +140,19 @@ struct SensorData {
   uint16_t range_right_mm;
 };
 
+// ESP32 -> Pi (0x83). One vitals sample, 1 Hz while measuring. LEN 7.
+// A value is only usable if its valid flag (vitals_flag::*) is set; 0 in a field never means
+// "measured zero". Temperatures are in 0.01 deg C. encode() clears the undefined flag bits.
+struct Vitals {
+  static constexpr MsgType kType = MsgType::Vitals;
+  static constexpr size_t kPayloadLen = 7;
+  uint8_t flags;
+  uint8_t heart_rate_bpm;
+  uint8_t spo2_percent;
+  int16_t temp_ir_cdeg;
+  int16_t temp_contact_cdeg;
+};
+
 // ESP32 -> Pi (0x85). Fault and safety flags (status_flag::*) plus battery voltage in
 // mV (0 if no voltage sensing). LEN 4. encode() clears the reserved flag bits.
 struct Status {
@@ -123,15 +169,19 @@ struct Status {
 // --------------------------------------------------------------------------
 
 size_t encode(const DriveCmd& m, uint8_t* out, size_t cap);
+size_t encode(const MeasureCmd& m, uint8_t* out, size_t cap);
 size_t encode(const SystemCmd& m, uint8_t* out, size_t cap);
 size_t encode(const Ack& m, uint8_t* out, size_t cap);
 size_t encode(const SensorData& m, uint8_t* out, size_t cap);
+size_t encode(const Vitals& m, uint8_t* out, size_t cap);
 size_t encode(const Status& m, uint8_t* out, size_t cap);
 
 AckStatus decode(const uint8_t* payload, size_t len, DriveCmd& out);
+AckStatus decode(const uint8_t* payload, size_t len, MeasureCmd& out);
 AckStatus decode(const uint8_t* payload, size_t len, SystemCmd& out);
 AckStatus decode(const uint8_t* payload, size_t len, Ack& out);
 AckStatus decode(const uint8_t* payload, size_t len, SensorData& out);
+AckStatus decode(const uint8_t* payload, size_t len, Vitals& out);
 AckStatus decode(const uint8_t* payload, size_t len, Status& out);
 
 // True for the TYPEs the Pi may send to the ESP32 (0x01..0x04). A frame with a valid

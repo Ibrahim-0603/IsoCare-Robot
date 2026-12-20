@@ -52,7 +52,13 @@ Controller::Controller(const ControllerConfig& cfg, uint32_t boot_ms)
       cal_n_(0),
       cal_min_(0),
       cal_max_(0),
-      cal_last_seq_(0) {
+      cal_last_seq_(0),
+      vitals_{false, false, 0, false, 0, true},   // "sensor ok" until told otherwise, like the gyro
+      last_vitals_ms_(boot_ms),
+      measuring_(false),
+      measure_mask_(0),
+      next_vitals_ms_(0),
+      vitals_fault_(false) {
   if (c_.gyro_cal_at_boot) start_gyro_cal(boot_ms);
 }
 
@@ -64,6 +70,7 @@ uint16_t Controller::flags() const {
   if (obst_ == ObstacleState::Stop) f |= proto::status_flag::kObstStop;
   if (range_fault_) f |= proto::status_flag::kRangeFault;
   if (imu_fault_) f |= proto::status_flag::kImuFault;
+  if (vitals_fault_) f |= proto::status_flag::kVitalsFault;
   return f;
 }
 
@@ -88,9 +95,52 @@ void Controller::apply(const Event& ev, uint32_t now_ms, TxBatch& out) {
       apply_system(ev.system.command, now_ms, out);
       break;
 
+    case Event::Kind::Measure:
+      apply_measure(ev.measure, now_ms, out);
+      break;
+
     case Event::Kind::None:
       break;
   }
+}
+
+// MEASURE_CMD: start or stop the vitals measurement. Always ACKed.
+//   * stop is always OK
+//   * start with an empty mask is BadPayload: there is nothing to measure
+//   * start while already measuring just changes the mask; the 1 Hz schedule goes on
+// A requested sensor that is not answering is not a refusal: the measurement runs, VITALS_FAULT
+// is set and the VITALS frames simply carry no valid value for it.
+void Controller::apply_measure(const proto::MeasureCmd& cmd, uint32_t now_ms, TxBatch& out) {
+  proto::AckStatus status = proto::AckStatus::Ok;
+  if (cmd.action == proto::MeasureAction::Stop) {
+    measuring_ = false;
+  } else if (cmd.sensor_mask == 0) {
+    status = proto::AckStatus::BadPayload;
+  } else {
+    if (!measuring_) next_vitals_ms_ = now_ms;   // the first VITALS goes out at once
+    measuring_ = true;
+    measure_mask_ = cmd.sensor_mask;
+  }
+  out.add(proto::Ack{static_cast<uint8_t>(proto::MsgType::MeasureCmd), status});
+}
+
+// One VITALS sample from the latest readings. Only what was asked for (the mask) and what is
+// valid is flagged; SpO2 and the contact temperature are never valid on this robot.
+proto::Vitals Controller::make_vitals(bool stale) const {
+  proto::Vitals v{};
+  if (stale) return v;   // the sensors task is silent: nothing here can be trusted
+  if ((measure_mask_ & proto::sensor_mask::kHeartRate) != 0) {
+    if (vitals_.finger) v.flags |= proto::vitals_flag::kFingerDetected;
+    if (vitals_.finger && vitals_.hr_valid) {
+      v.flags |= proto::vitals_flag::kHrValid;
+      v.heart_rate_bpm = vitals_.bpm;
+    }
+  }
+  if ((measure_mask_ & proto::sensor_mask::kIrTemp) != 0 && vitals_.temp_sensor_ok && vitals_.temp_valid) {
+    v.flags |= proto::vitals_flag::kIrTempValid;
+    v.temp_ir_cdeg = vitals_.temp_cdeg;
+  }
+  return v;
 }
 
 void Controller::apply_system(proto::SystemCommand cmd, uint32_t now_ms, TxBatch& out) {
@@ -127,6 +177,12 @@ void Controller::step(uint32_t now_ms, TxBatch& out) {
       c_.i2c_stale_ms != 0 && static_cast<uint32_t>(now_ms - last_i2c_ms_) >= c_.i2c_stale_ms;
   imu_fault_ = i2c_stale || !i2c_.gyro_ok;
   update_gyro_cal(now_ms);
+
+  // Vitals: a requested sensor that does not answer, or a silent sensors task, is VITALS_FAULT.
+  const bool vitals_stale =
+      c_.vitals_stale_ms != 0 && static_cast<uint32_t>(now_ms - last_vitals_ms_) >= c_.vitals_stale_ms;
+  vitals_fault_ = measuring_ && (vitals_stale || ((measure_mask_ & proto::sensor_mask::kIrTemp) != 0 &&
+                                                  !vitals_.temp_sensor_ok));
 
   // Sensors silent: no new ranges for range_stale_ms. The last reading is trusted until then;
   // after that the robot cannot see, so forward motion is blocked and RANGE_FAULT is set.
@@ -184,6 +240,12 @@ void Controller::step(uint32_t now_ms, TxBatch& out) {
     if (reached(now_ms, next_sensor_ms_)) {
       next_sensor_ms_ = now_ms + c_.sensor_period_ms;  // fell behind: do not burst to catch up
     }
+  }
+
+  // VITALS: 1 Hz while measuring, the first one as soon as the measurement starts.
+  if (measuring_ && reached(now_ms, next_vitals_ms_)) {
+    out.add(make_vitals(vitals_stale));
+    next_vitals_ms_ = now_ms + c_.vitals_period_ms;
   }
 
   // STATUS: immediately on any change, plus every status_period_ms.

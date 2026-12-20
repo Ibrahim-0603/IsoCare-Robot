@@ -29,6 +29,24 @@ AckStatus decode(const uint8_t* p, size_t len, DriveCmd& out) {
   return AckStatus::Ok;
 }
 
+// -------------------------------------------------------------- MeasureCmd
+
+size_t encode(const MeasureCmd& m, uint8_t* out, size_t cap) {
+  if (!room(out, cap, MeasureCmd::kPayloadLen)) return 0;
+  out[0] = static_cast<uint8_t>(m.action);
+  out[1] = m.sensor_mask;
+  return MeasureCmd::kPayloadLen;
+}
+
+AckStatus decode(const uint8_t* p, size_t len, MeasureCmd& out) {
+  if (!exact(p, len, MeasureCmd::kPayloadLen)) return AckStatus::BadPayload;
+  if (p[0] > static_cast<uint8_t>(MeasureAction::Start)) return AckStatus::BadPayload;  // action is 0 or 1
+  if ((p[1] & ~sensor_mask::kDefinedMask) != 0) return AckStatus::BadPayload;           // mask has 3 bits
+  out.action = static_cast<MeasureAction>(p[0]);
+  out.sensor_mask = p[1];
+  return AckStatus::Ok;
+}
+
 // --------------------------------------------------------------- SystemCmd
 
 size_t encode(const SystemCmd& m, uint8_t* out, size_t cap) {
@@ -88,6 +106,28 @@ AckStatus decode(const uint8_t* p, size_t len, SensorData& out) {
   out.range_front_mm = get_u16(p + 14);
   out.range_left_mm = get_u16(p + 16);
   out.range_right_mm = get_u16(p + 18);
+  return AckStatus::Ok;
+}
+
+// ------------------------------------------------------------------ Vitals
+
+size_t encode(const Vitals& m, uint8_t* out, size_t cap) {
+  if (!room(out, cap, Vitals::kPayloadLen)) return 0;
+  out[0] = static_cast<uint8_t>(m.flags & vitals_flag::kDefinedMask);  // undefined bits go out as 0
+  out[1] = m.heart_rate_bpm;
+  out[2] = m.spo2_percent;
+  put_i16(out + 3, m.temp_ir_cdeg);
+  put_i16(out + 5, m.temp_contact_cdeg);
+  return Vitals::kPayloadLen;
+}
+
+AckStatus decode(const uint8_t* p, size_t len, Vitals& out) {
+  if (!exact(p, len, Vitals::kPayloadLen)) return AckStatus::BadPayload;
+  out.flags = p[0];
+  out.heart_rate_bpm = p[1];
+  out.spo2_percent = p[2];
+  out.temp_ir_cdeg = get_i16(p + 3);
+  out.temp_contact_cdeg = get_i16(p + 5);
   return AckStatus::Ok;
 }
 

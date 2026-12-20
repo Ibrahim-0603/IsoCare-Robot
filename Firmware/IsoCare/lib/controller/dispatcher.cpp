@@ -30,6 +30,18 @@ Dispatch dispatch(const proto::Frame& frame) {
       break;
     }
 
+    case static_cast<uint8_t>(proto::MsgType::MeasureCmd): {
+      proto::MeasureCmd cmd{};
+      if (proto::decode(frame.payload, frame.len, cmd) == proto::AckStatus::Ok) {
+        d.event.kind = Event::Kind::Measure;
+        d.event.measure = cmd;
+      } else {
+        d.reply = true;
+        d.ack = proto::Ack{frame.type, proto::AckStatus::BadPayload};
+      }
+      break;
+    }
+
     default:
       d.reply = true;
       d.ack = proto::Ack{frame.type, proto::AckStatus::UnknownType};

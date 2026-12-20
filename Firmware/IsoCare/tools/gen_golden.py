@@ -91,6 +91,24 @@ def main():
          [(n, tuple(none if v is None else v for v in f), codec.SensorData(*f).to_frame())
           for n, f in sensor])
 
+    measure = [('start_hr', codec.MeasureAction.START, 0x01), ('start_all', codec.MeasureAction.START, 0x07),
+               ('start_ir_temp', codec.MeasureAction.START, 0x02), ('stop', codec.MeasureAction.STOP, 0x00),
+               ('stop_all', codec.MeasureAction.STOP, 0x07)]
+    emit('GOLDEN_MEASURE', 'GoldenMeasure', [('uint8_t', 'action'), ('uint8_t', 'sensor_mask')],
+         [(n, (int(a), m), codec.MeasureCmd(a, m).to_frame()) for n, a, m in measure])
+
+    vf = codec.VitalsFlag
+    vitals = [('nothing_valid', 0, 0, 0, 0, 0),
+              ('hr_and_temp', int(vf.HR_VALID | vf.IR_TEMP_VALID | vf.FINGER_DETECTED), 72, 0, 3640, 0),
+              ('finger_no_hr', int(vf.FINGER_DETECTED), 0, 0, 0, 0),
+              ('temp_only', int(vf.IR_TEMP_VALID), 0, 0, 3512, 0),
+              ('all_flags', 0x1F, 255, 100, -1, 32767),
+              ('byte_order', int(vf.HR_VALID), 1, 2, 0x0102, -2)]
+    emit('GOLDEN_VITALS', 'GoldenVitals',
+         [('uint8_t', 'flags'), ('uint8_t', 'hr'), ('uint8_t', 'spo2'), ('int16_t', 'temp_ir'),
+          ('int16_t', 'temp_contact')],
+         [(n, f, codec.Vitals(*f).to_frame()) for n, *f in vitals])
+
     flag = codec.StatusFlag
     status = [('clear', 0, 0), ('estop_obst_stop', int(flag.ESTOP | flag.OBST_STOP), 12100),
               ('all_defined_flags', 0x00FF, 65535), ('watchdog', int(flag.WATCHDOG), 10500),
